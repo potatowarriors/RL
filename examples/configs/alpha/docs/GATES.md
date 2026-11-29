@@ -566,6 +566,9 @@ Pai `eval_sft/prefix_cache_check.py` (서버 두 대에 같은 토큰을 강제�
 - 재개 확인 (드라이버 로그): `successfully loaded checkpoint from …/ckpt_s6/step_40/policy/weights` · `Restoring replay buffer from checkpoint` · `Refitting policy generation with actual model weights` → `Updated weight version to 40` · `target_weight` 40 (빈 31 그룹) 과 41 (32 그룹) 배치 시작 · `wandb: Resuming run teacher_swe_e2e_s6`.
 - 앞 구간 로그: `results/alpha/teacher_swe_e2e/s6_pre_resume_step40/` (`s6.steps1-40.log` · `rollout_groups.steps1-40.jsonl` · `swe_agents_train.steps1-40.log`). 그룹 로그는 이어 쓰기라 `s6/rollout_groups.jsonl` 에 전 구간이 있다.
 - 감시: 턴 수 · 패치 생성률 조건은 보고만 한다 (결정 97). 재개 뒤 첫 step 들의 결과는 이 아래에 적는다.
+- **재개 뒤 step 41 · 42 (14:14 · 14:24) — 통과.** KL 0.00201 · 0.00189 (KL / 엔트로피 0.00404 · 0.00409 — 엔트로피가 0.497 · 0.461 로 올라 KL 이 따라 오른 것), 유효 시퀀스 254 · 254, 해결률 1.2% · 2.3%, 한도에 걸림 0.4% · 3.5%, 시간 초과 0.7% · 0.0% (동시 기동이었지만 롤아웃이 짧아 한도 안에 끝났다), 평균 턴 74.5 · 83.2. 격리 표지 4/4 · 배치 재시도 0 · 결과 파일 유실 0. W&B 는 `_step` 81 · 82 로 이어졌다 (1 ~ 82, 빠진 step 없음).
+  - 감시가 낸 "빈 궤적 재실행 1 건" 은 12:30 정지의 흔적이다: 12:25:18 에 시작한 롤아웃 (`leafwing-studios__leafwing-input-manager-573`) 이 엔진이 내려가며 `ClientResponseError` 로 끝나 모델 호출 기록 없이 돌아왔고, Gym 서버 로그의 `Shutting down` (58435 줄) 바로 뒤 (58441 줄) 에 재실행 줄이 찍혔다. 제 결과를 지운 롤아웃이 아니다.
+  - 알아 둘 것: Gym 서버 로그는 재개 때 이어 쓰인다. 격리 점검의 "내려가기 전의 `No completion files found`" 는 첫 `Shutting down` 앞만 세므로 재개 뒤의 것은 세지 않는다 (보고 전용 값이다 — 중단 판정에 쓰는 유실 · 재실행 수는 전체를 센다). 그룹 로그의 step 41 에는 정지 전에 만들어져 버려진 그룹 21 개가 함께 들어 있다 (52 그룹 · 416 롤아웃 — 학습에 쓰인 것은 정지 뒤의 31 개와 체크포인트의 버퍼에 있던 1 개).
 
 **단축의 원인 진단 — 독립 검증 판정 (2026-11-29 13:15, 두 단계 블라인드 · Opus · xhigh): A 확인 (수정 포함) · B 확인 (수정 포함) · C 증거 부족 · D 반박.** 진단서와 스크립트 `$NRL_ROOT/gates/swe_e2e_s6/s6/diag_stop40/` (`diagnosis.md` 끝의 "독립 검증 뒤의 수정", `mass.py` · `verifier/`).
 
