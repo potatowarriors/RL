@@ -561,6 +561,12 @@ Pai `eval_sft/prefix_cache_check.py` (서버 두 대에 같은 토큰을 강제�
 - 엔트로피 0.40 → 0.47, KL 0.0016 → 0.0019 (비율 0.0040 ~ 0.0042 그대로), 롤아웃당 거부된 도구 호출 0.34 → 0.14.
 - 원인 진단 (`problem-diagnosis`) 과 다음 단계의 선택지는 이 아래에 잇는다.
 
+**본 런 `s6` 재개 — 2026-11-29 12:50, `ckpt_s6/step_40` 에서 같은 명령으로 (`RL_PLAN.md` 결정 97, 사용자 "왜 정지해 계속 진행해").** 정지는 승인 없는 것이었다 (`KNOWN_ISSUES.md` 11-29).
+- 기동 전 점검: 레시피 검사 ERROR 0 · 런이 읽는 코드 (`nemo_rl/` · 레시피 · `runs/`) 는 기동 커밋 `8603802b7` 뒤로 변화 없음 · 두 노드 GPU 0 MiB · 재개 첫 step 의 NCCL 메모리 함정 대책 (`NCCL_MAX_NCHANNELS: "16"`) 은 부모 레시피에 있다.
+- 재개 확인 (드라이버 로그): `successfully loaded checkpoint from …/ckpt_s6/step_40/policy/weights` · `Restoring replay buffer from checkpoint` · `Refitting policy generation with actual model weights` → `Updated weight version to 40` · `target_weight` 40 (빈 31 그룹) 과 41 (32 그룹) 배치 시작 · `wandb: Resuming run teacher_swe_e2e_s6`.
+- 앞 구간 로그: `results/alpha/teacher_swe_e2e/s6_pre_resume_step40/` (`s6.steps1-40.log` · `rollout_groups.steps1-40.jsonl` · `swe_agents_train.steps1-40.log`). 그룹 로그는 이어 쓰기라 `s6/rollout_groups.jsonl` 에 전 구간이 있다.
+- 감시: 턴 수 · 패치 생성률 조건은 보고만 한다 (결정 97). 재개 뒤 첫 step 들의 결과는 이 아래에 적는다.
+
 ## 커널·데이터 (K·D)
 
 | # | 게이트 | 도구 | 기준 | 결과 |
