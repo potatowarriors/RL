@@ -9,6 +9,15 @@ pre-train·SFT·벤치 쪽 사고는 Pai `examples/alpha/docs/KNOWN_ISSUES.md` �
 2026-11-12 정리: **2026-10-07 이전 항목** (RL 준비 단계 — 스케줄러 재개 assert · HF 반출 토크나이저 · async_save · strict 도구 제약 디코딩 · batched tokens · 첫 턴 길이 · pidfd refit · R4 NaN · 장문맥 단편화 OOM · 턴 경계 · Gym 렌더 차이 · 엔진 동등성 · **GDN 재귀 상태 bf16** · zero-centered RMSNorm · **환경 원장 #1~#27**) 은 [`archive/KNOWN_ISSUES_2026-08_10-07.md`](archive/KNOWN_ISSUES_2026-08_10-07.md) 로 옮겼다.
 
 
+## 평가 fleet 의 엔진 정지 감지가 멈추지 않은 엔진에 걸렸다 — 지표 표본 하나의 누락을 128 초 정지로 읽는다 (2026-12-01, ✅ 독립 검증 확인 · 분석기 수정은 미적용)
+
+- **증상**: `analyze_swe_cache_run.py evalstart_s35` 가 "8000: 정지 의심 128s" 로 종료 코드 2. 시작 체크포인트 평가의 규칙 ③ (`GATES.md` "S7") 에서 "고르지 않고 보고" 에 해당.
+- **원인**: 수집기 (`runs/swe_fleet_metrics.sh`, 60 초마다 `curl -m 5`) 가 12:41:29 의 포트 8000 표본을 놓쳤다. 분석기의 "`/metrics` 무응답 구간" 분기는 간격이 120 초를 넘고 그 사이 생성 속도가 평소의 1/4 아래면 간격 전체를 정지로 적는다. 그 시간대는 fleet 전체의 호출이 줄어든 때 (물결 사이) 였다. 엔진은 계속 생성했다 — 서사 · 수치 · 반증 시험은 `GATES.md` "S7" 과 `$NRL_ROOT/gates/swe_e2e_easy_prep/diag_stall_s35/diagnosis.md`.
+- **대응**: 없음 (기록). 분석기 · 수집기를 고치는 것 (표본 누락과 정지를 가르기 — 예: 엔진 로그의 10 초 틱으로 교차 확인, curl 종료 코드 기록) 은 게이트 측정 방식의 변경이라 승인 대상이다.
+- **선행 사례**: upstream vLLM — 통계 틱은 API 서버 이벤트 루프의 작업이고 유휴면 찍지 않는다 (`serve/utils/server_utils.py:540` · `v1/metrics/loggers.py:223`). FlashInfer 교착 선례 (아래 2026-11-01) 는 누계가 그대로이고 회복하지 않는다 — 모습이 다르다. 프론티어 · Ultra: 해당 없음.
+- **독립 검증**: 확인 (새 에이전트 Opus · xhigh, 두 단계 블라인드). 반론 요지 — 기준 속도는 408 tok/s (내가 적은 383 은 다른 정의) · 8000 로그의 빠진 틱은 막힘이 아니라 유휴 억제 · 막힌 것은 8000 만이 아니라 엔진 여섯 개 (2 ~ 11 초 이상) · 내 반증 시험 (창 안 최대 지연) 은 턴 기록이 빈 4 행을 못 본다 → 엔진 틱 시험으로 교체 · "불리한 방향뿐" 은 체계적 성분에 한함.
+- **교훈**: 감지기가 걸리면 감지기가 본 분기부터 확인한다 (같은 문구 "정지 의심" 이 서로 다른 세 분기에서 나온다). 60 초 표본 하나의 누락은 정지의 증거가 아니다.
+
 ## sub1 단독 SWE 평가의 기동이 두 번 막혔다 — Gym 로컬 Ray 의 첫 드라이버 등록 대기 · FlashInfer GDN 커널의 첫 빌드가 NFS 헤더 open 경합으로 20 분 넘게 (2026-12-01, ✅ 둘 다 원인 확인 · 실행 경로 복구)
 
 - **배경**: 시작 체크포인트 평가 (`RL_PLAN.md` 결정 98) 를 사용자 지시로 sub1 에서만 돌린다. `runs/eval_swe_student.sh` 는 main1 fleet + 2 노드 Ray 를 전제로 쓰였고, sub1 단독 (`RAY_HEAD=local`) 은 11-25 `student_stub2` 에서 한 번 시도했다가 멈춰서 버린 경로였다.
