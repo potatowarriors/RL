@@ -68,6 +68,9 @@ python examples/configs/alpha/tools/analyze_rollout_logprob_gap.py <dir>/exp_*/t
 
 | 날짜 | 증상 | 원인 → 대응 |
 |---|---|---|
+| 12-01 | `RAY_HEAD=local` (Gym 이 Ray 를 직접 띄움) 에서 `gym env start` 가 `ray.init()` 에서 돌아오지 않음 | Ray 2.56.1 은 첫 드라이버의 등록 응답을 미리 띄우는 워커 220 개가 전부 등록될 때까지 미룬다 — 60 초 안에 못 뜬 워커가 있으면 영영 멈춘다 → 실행기가 `RAY_prestart_worker_first_driver=0` 을 준다 (`docs/KNOWN_ISSUES.md` 12-01) |
+| 12-01 | 새 노드 (컨테이너 재생성 뒤) 에서 Pai fleet 가 20 분 넘게 준비되지 않음 | FlashInfer `gdn_prefill_sm90` JIT 캐시가 노드 홈 `~/.cache/flashinfer` 에 있어 사라진다. 첫 빌드는 nvcc 65 개가 NFS venv 헤더 open 에서 경합해 15 ~ 30 분 → 실행기의 30 분 준비 한도 전에 끝나는지 본다 (`docs/KNOWN_ISSUES.md` 12-01) |
+| 12-01 | SWE 롤아웃 결과에서 `per_turn_metrics` 가 빈 행을 "모델 호출 0 회" 로 셈 | 시간 초과 · 메모리 초과 · 비정상 종료 행은 모델이 수백 번 불렸어도 비어 있다 → 호출 여부 · 횟수는 `response.output` 의 항목으로 센다 (`docs/GATES.md` "S7") |
 | 11-29 | 본 런을 승인 없이 멈춤 (`s6` step 40, 20 분 뒤 재개) | 결정 기록의 "보고" 조건을 보고에서 "멈추고 보고" 로 올려 적고, 사전 고지 + 무응답을 승인으로 취급 → **런 중단은 사용자가 그 조건에 멈춤을 승인했을 때만. 감시의 보고 조건은 보고만. 재개 전 드라이버 로그를 보존한다 (`launch.sh` 가 덮어쓴다)** (`KNOWN_ISSUES.md` 11-29 · `RL_PLAN.md` 결정 97) |
 | 11-28 | SWE E2E 의 step 1 · 3 에서 시간 초과 16 ~ 22% (마스킹), 첫 step 점검의 "이력 없는 롤아웃 12.5%" 상한 초과 | 롤아웃 128 개가 한꺼번에 뜨면 (기동 직후 · 시스템이 빈 뒤의 배치) 기동이 중앙 약 600 초 — 1,800 초 한도에 포함돼 그 물결의 21 ~ 34% 가 시간 초과. 마스킹된 시간 초과는 보상 0 으로 그룹 기준선에 남는다. 건수 기준 (필터 0 · 12.5%) 은 step 당 64 롤아웃 때의 값 (`KNOWN_ISSUES.md` 11-28) |
 | 11-27 | SWE 런에서 `NeMo-Gym batch did not complete prompt groups … retrying` 이 뜨고 배치가 통째로 다시 돎, 종료 때 vLLM 엔진이 `sem_unlink` FileNotFoundError | 한 에이전트 컨테이너의 삭제 명령이 모든 컨테이너가 함께 쓰는 `OpenHands/evaluation/oh` 와 호스트 `/dev/shm` 까지 지움 (Gym 의 공유 읽기 · 쓰기 마운트 + `mount dev`) → 빈 결과 → 학습기가 배치 전체 재시도 (오류는 안 찍힌다). 판별: 두 노드의 `/dev/shm` 항목 수 · Gym 서버 로그의 `No completion files found` · `Expected exactly one file`. 조치는 `docs/STATUS.md` (KNOWN_ISSUES 11-27) |

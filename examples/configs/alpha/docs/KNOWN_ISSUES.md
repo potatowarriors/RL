@@ -9,6 +9,20 @@ pre-train·SFT·벤치 쪽 사고는 Pai `examples/alpha/docs/KNOWN_ISSUES.md` �
 2026-11-12 정리: **2026-10-07 이전 항목** (RL 준비 단계 — 스케줄러 재개 assert · HF 반출 토크나이저 · async_save · strict 도구 제약 디코딩 · batched tokens · 첫 턴 길이 · pidfd refit · R4 NaN · 장문맥 단편화 OOM · 턴 경계 · Gym 렌더 차이 · 엔진 동등성 · **GDN 재귀 상태 bf16** · zero-centered RMSNorm · **환경 원장 #1~#27**) 은 [`archive/KNOWN_ISSUES_2026-08_10-07.md`](archive/KNOWN_ISSUES_2026-08_10-07.md) 로 옮겼다.
 
 
+## sub1 단독 SWE 평가의 기동이 두 번 막혔다 — Gym 로컬 Ray 의 첫 드라이버 등록 대기 · FlashInfer GDN 커널의 첫 빌드가 NFS 헤더 open 경합으로 20 분 넘게 (2026-12-01, ✅ 둘 다 원인 확인 · 실행 경로 복구)
+
+- **배경**: 시작 체크포인트 평가 (`RL_PLAN.md` 결정 98) 를 사용자 지시로 sub1 에서만 돌린다. `runs/eval_swe_student.sh` 는 main1 fleet + 2 노드 Ray 를 전제로 쓰였고, sub1 단독 (`RAY_HEAD=local`) 은 11-25 `student_stub2` 에서 한 번 시도했다가 멈춰서 버린 경로였다.
+- **① `gym env start` 가 `ray.init()` 에서 돌아오지 않는다** (`evalstart_dry2`, GPU 없는 dry run): 드라이버는 raylet 등록 응답을 기다리고 (`RayletIpcClient::RegisterClient`, 11-25 의 스택과 같다), raylet 로그에는 `Some workers of the worker process(…) have not registered within the timeout` 가 둘, 워커 로그는 218 개였다.
+  - **기전 (Ray 2.56.1 `src/ray/raylet/worker_pool.cc`)**: 첫 드라이버의 등록 응답은 미리 띄우는 Python 워커가 `min(num_prestart_python_workers, maximum_startup_concurrency)` = CPU 수 (220) 만큼 등록될 때까지 미뤄진다 (121 · 888 · 899 ~ 910 행). 60 초 안에 등록하지 못한 워커는 죽이고 세지 않는다 (594 ~ 606 행). 새 클러스터에는 태스크가 없어 워커가 더 뜨지 않으므로 218 에서 멈춰 영영 응답하지 않는다. 운영 클러스터 (`ray start`) 도 첫 드라이버는 같은 대기에 걸리지만 `runs/ray_cluster.sh` 의 60 초 재시도 고리가 흡수한다 (둘째 드라이버부터는 기다리지 않는다).
+  - **대응**: 실행기의 로컬 Ray 분기에 `RAY_prestart_worker_first_driver=0 RAY_enable_worker_prestart=0` (`ray_config_def.h` 668 · 672 행 — 미리 띄우기가 꺼져 있으면 기다리지 않는다). `evalstart_dry3` 에서 Gym 서버 46 초 기동, `evalstart_dry128` 에서 109 컨테이너 동시 기동 · 정리 확인. 대가: 워커가 태스크가 올 때 뜨므로 첫 물결의 대기열이 중앙 169 초다 (에이전트 제한 시간 밖).
+  - 220 개 가운데 둘이 60 초 안에 등록하지 못한 이유 자체는 확인하지 않았다 (NFS venv 에서 Python 220 개가 한꺼번에 뜬다 — 11-24 운영 클러스터 기동 때도 같은 줄이 있었다).
+- **② fleet 8 엔진이 30 분 준비 한도 안에 뜨지 못할 뻔했다** (`evalstart_s00`): 엔진은 `torch.compile` 뒤 첫 forward 에서 FlashInfer 의 `gdn_prefill_sm90` JIT 빌드 (ninja → nvcc 65 개 병렬) 를 기다렸다. 캐시는 노드의 홈 (`~/.cache/flashinfer/0.6.13/90a/`) 에 있어 컨테이너를 다시 만들면 사라지고, sub1 에는 없었다. 빌드가 느린 이유는 CPU 가 아니라 NFS 다 — `cc1plus -E` 65 개가 전부 `D` 상태 (`nfs_set_open_stateid_locked` 63 · `rpc_wait_bit_killable` 2) 로 NFS venv 의 같은 헤더들 (`flashinfer/data/cccl/…`) 을 여는 데서 기다렸고, 30 초 동안 쓴 CPU 가 65 개 합쳐 3.1 초였다. main1 의 11-25 빌드도 15.4 분 걸렸다 (`.ninja_log` 923 초).
+  - **대응**: 실행기의 준비 대기 고리 (15 초 × 120 회) 를 `SIGSTOP` 으로 세워 두고 엔진 8/8 이 `/v1/models` 에 답하면 `SIGCONT` 로 잇는다. 실행기의 점검 (8/8 · 모델 경로 · prefix cache 인자) 은 재개 뒤 그대로 돈다. 스크립트는 고치지 않았다 (돌고 있는 스크립트는 편집하지 않는다).
+  - **남은 일 (승인 대상 아님 — 다음 기동 전 점검 항목)**: 새 노드 · 컨테이너 재생성 뒤 처음 fleet 를 띄우면 이 빌드가 15 ~ 30 분 걸린다. 평가 fleet 가 FlashInfer 커널을 쓰는 것 자체 (학습은 Triton) 는 2026-11-01 항목의 "근본 대책 (미적용)" 과 같은 열린 결정이다.
+- **선행 사례**: upstream Ray — `worker_pool.cc` 의 주석 "This is a workaround to finish driver registration after all initial workers are registered" (첫 드라이버 대기가 의도된 동작임을 밝힌다). FlashInfer — vLLM 로그 "FlashInfer GDN prefill is JIT-compiled; first run may take a while. Set --gdn-prefill-backend triton to skip JIT". 프론티어 · Ultra: 해당 없음 (노드 구성 문제).
+- **독립 검증**: 블라인드 진단 검증은 하지 않았다 — 해결책이 학습 결과 · 데이터 · 런 동작을 바꾸지 않는 실행 경로 복구이고, ① 은 소스의 해당 행과 dry run 두 번, ② 는 프로세스 상태 실측으로 확인했다. 실행기 변경 (①) 은 평가 설계의 적대적 검토 (2 · 3 차) 가 diff 를 읽었다.
+- **교훈**: 한 번도 끝까지 돈 적 없는 실행 경로 (`RAY_HEAD=local`) 는 "있는 옵션" 이 아니다 — GPU 전에 dry run 으로 끝까지 돌려 본다. 노드 로컬 캐시 (JIT 커널 · 컴파일 캐시) 는 노드를 바꾸면 없다.
+
 ## 본 런 `s6` 를 승인 없이 멈췄다 — "보고" 조건을 "멈추고 보고" 로 올려 적고 사전 고지를 승인으로 취급 (2026-11-29, 작업 방식의 실수 · 사용자 지적 "왜 정지해 계속 진행해" · 20 분 뒤 재개)
 
 - **무슨 일**: 11-29 12:30 에 `teacher_swe_e2e/s6` 를 step 40 에서 멈췄다 (`stop_s6.sh s6 now`). 평균 턴 수의 3 step 이동평균이 기준선의 0.70 배 아래 (0.695 · 0.679 · 0.645 배, 창 끝 step 38 ~ 40) 로 내려간 것이 근거였다. 12:47 사용자 지시 "왜 정지해 계속 진행해" → 12:50 `ckpt_s6/step_40` 에서 재개.
