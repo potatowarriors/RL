@@ -10,6 +10,8 @@
 #            RAY_HEAD (기본 main1:6379) — `local` 이면 클러스터에 붙지 않고 Gym 이 띄우는 로컬 Ray 를 쓴다 (Gym 과 클러스터의 Ray 버전이 다를 때.
 #                    컨테이너가 이 노드에만 뜨고, Apptainer 환경변수는 실행기가 직접 준다)
 #            OH_LOG=1 — OpenHands 디버그 로그를 켠다 (진단용, 기본은 Gym 과 같이 CRITICAL)
+#            EVAL_NODE (기본 main1) — 이 실행기를 띄우는 노드. main1 이 아니면 (예: sub1) `RAY_HEAD=local` 이어야 한다: fleet (그 노드의 GPU 8 장) ·
+#                    Gym 서버 · 컨테이너가 전부 그 노드에만 뜬다 (2026-12-01, main1 GPU 를 쓰지 않는 평가). 로그의 "main1" 칸은 그때 이 노드의 값이다
 #            DRY=1 — GPU 없이 기동 경로만 돌린다: fleet 를 띄우지 않고 모델 주소를 죽은 포트로 둔다. Gym 서버 주소 · 두 노드의 컨테이너 기동 ·
 #                    클라이언트 접속 · 컨테이너 정리를 CPU 로 확인하는 용도다 (롤아웃은 모델 호출에서 실패한다). 승인 없이 돌릴 수 있다.
 # 결과: $NRL_ROOT/p0_measure/swe/<tag>/{rollouts.jsonl,rollouts_failures.jsonl,node_samples.tsv,run.log}. GPU 를 잡는다 — 승인 뒤에만 띄운다.
@@ -18,17 +20,20 @@ set -u
 TAG=$1; CK=$(readlink -f "$2"); INPUT=$(readlink -f "$3"); CONC=${4:-128}; REPEATS=${5:-1}
 TURNS=${TURNS:-200}; AGENT_TIMEOUT=${AGENT_TIMEOUT:-1800}; MEM_MB=${MEM_MB:-32768}; MAXLEN=${MAXLEN:-131072}; MEM_STOP_GIB=${MEM_STOP_GIB:-1400}; DRY=${DRY:-0}; OH_LOG=${OH_LOG:-0}
 NRL=${NRL_ROOT:-/home/work/vidsearch/tools/nemo_rl}; P=$NRL/p0_measure; D=$P/swe/$TAG; GYM=${GYM:-/home/work/vidsearch/tools/Gym}; SIF=$NRL/sif/swe
-STUB_URL=${STUB_URL:-}; RAY_HEAD=${RAY_HEAD:-main1:6379}
+STUB_URL=${STUB_URL:-}; RAY_HEAD=${RAY_HEAD:-main1:6379}; EVAL_NODE=${EVAL_NODE:-main1}
 REPO=$(cd "$(dirname "$0")/../../../.." && pwd); HERE=$REPO/examples/configs/alpha/runs
 PAI=/home/work/vidsearch/repos/project_s/Pai-Megatron-Patch/examples/alpha
 MODEL_CFG=${MODEL_CFG:-$HERE/alpha_vllm_model_swe_8k.yaml}
 PREFIX_CACHE=${PREFIX_CACHE:-0}; case "$PREFIX_CACHE" in 0|1) ;; *) echo "PREFIX_CACHE 는 0 또는 1"; exit 1 ;; esac
-PROMPT_MIX=${PROMPT_MIX:-codeact}   # codeact | codex | opencode | all (세 가지를 롤아웃마다 무작위 — RL_PLAN 결정 81)
+PROMPT_MIX=${PROMPT_MIX:-codeact}   # codeact | codex | opencode | all (세 가지를 롤아웃마다 무작위 — RL_PLAN 결정 81) |
+                                     # all_fixed (세 가지를 과제 ID 를 시드로 고정 — 학습 레시피 teacher_swe_e2e_alpha.yaml 과 같은 배정, 결정 89)
 PORTS="8000 8001 8002 8003 8004 8005 8006 8007"
 mkdir -p $D; LOG=$D/run.log
 log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 ray_py() { "$NRL/clean_run.sh" /usr/bin/env RAY_ADDRESS=main1:6379 "$NRL/venv-driver/bin/python" -I "$@" </dev/null 2>/dev/null; }
 on_sub1() { timeout 25 ssh -o BatchMode=yes -o ConnectTimeout=10 sub1 "$1" 2>/dev/null | tail -1; }
+# Ray 상태 API (대시보드 :8265) 는 head 노드의 127.0.0.1 에만 묶여 있다 — 다른 노드에서 띄우면 클러스터 점검 (다른 런 · GPU 점유) 은 main1 에 시켜서 본다
+[ "$EVAL_NODE" = main1 ] || ray_py() { timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=10 main1 "$NRL/clean_run.sh /usr/bin/env RAY_ADDRESS=main1:6379 $NRL/venv-driver/bin/python -I $*" </dev/null 2>/dev/null; }
 PLUGINS=${PLUGINS:-$REPO/examples/configs/alpha/gym_plugins}
 SERVER_DIRS="$GYM/responses_api_agents/swe_agents $GYM/responses_api_models/vllm_model $PLUGINS/responses_api_models/alpha_vllm_model"
 gym_server_pids() {  # Gym 자식 서버 (`python app.py`) 는 명령줄로 구분되지 않는다 — cwd 로 찾는다
@@ -81,7 +86,8 @@ trap 'log "signal — 정리"; cleanup; exit 130' INT TERM
 trap cleanup EXIT
 
 # 0. 기동 전 점검 — 하나라도 깨지면 GPU 를 잡기 전에 멈춘다
-[ "$(hostname)" = main1 ] || { log "ABORT: main1 에서 띄운다 (지금 $(hostname))"; exit 1; }
+[ "$(hostname)" = "$EVAL_NODE" ] || { log "ABORT: $EVAL_NODE 에서 띄운다 (지금 $(hostname), EVAL_NODE 로 바꾼다)"; exit 1; }
+[ "$EVAL_NODE" = main1 ] || [ "$RAY_HEAD" = local ] || { log "ABORT: EVAL_NODE=$EVAL_NODE 는 RAY_HEAD=local 과 함께 쓴다 (클러스터에 붙으면 컨테이너가 다른 노드에도 뜬다)"; exit 1; }
 [ -f "$CK/model.safetensors.index.json" ] || { log "ABORT: HF 체크포인트가 아니다: $CK"; exit 1; }
 [ -s "$INPUT" ] || { log "ABORT: 입력이 비었다: $INPUT"; exit 1; }
 [ -e $D/rollouts.jsonl ] && { log "ABORT: $D/rollouts.jsonl 이 이미 있다"; exit 1; }
@@ -123,11 +129,15 @@ ra=$(ray_py "$HERE/gpu_check.py" | awk '/NRL_RUN_ACTORS/{print $2}')
 [ "$ra" = "0" ] || { log "ABORT: NRL_RUN_ACTORS=${ra:-?} — 다른 NeMo-RL 런이 살아 있다"; exit 1; }
 busy=$(ray_py "$HERE/gpu_check.py" | awk '/BUSY_GPUS/{print $2}')
 [ "$busy" = "0" ] || { log "ABORT: BUSY_GPUS=${busy:-?}"; exit 1; }
-MAIN_IP=$(getent hosts main1 | awk '{print $1}')
+if [ "$EVAL_NODE" != main1 ] && [ "$DRY" != 1 ] && [ -z "$STUB_URL" ]; then   # 클러스터 점검은 Ray 노드 목록으로 본다 — 이 노드가 빠져 있어도 fleet 가 뜰 GPU 를 직접 확인한다
+  lbusy=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 >= 1024' | wc -l); ngpu=$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l)
+  [ "$lbusy" = 0 ] && [ "$ngpu" = 8 ] || { log "ABORT: 이 노드 ($EVAL_NODE) 의 GPU 가 비어 있지 않다 (1 GiB 이상 $lbusy 장 · 전체 $ngpu 장)"; exit 1; }
+fi
+MAIN_IP=$(getent hosts $EVAL_NODE | awk '{print $1}')   # Gym 서버가 묶이는 주소 = 이 실행기를 띄운 노드
 python3 -I $HERE/swe_kill_containers.py orphans > $D/fuse_before.main1; on_sub1 "python3 -I $HERE/swe_kill_containers.py orphans > $D/fuse_before.sub1; echo ok" > /dev/null
 [ -e $D/fuse_before.sub1 ] || { log "ABORT: sub1 의 FUSE 고아 목록을 적지 못했다 (ssh)"; exit 1; }
 ROWS=$(wc -l < $INPUT); FUSE0=$(fuse_orphans)
-log "armed: tag=$TAG gym_dir=$GYM ray=$RAY_HEAD model_cfg=$(basename $MODEL_CFG) prefix_cache=$PREFIX_CACHE prompt_mix=$PROMPT_MIX ck=$CK input=$ROWS repeats=$REPEATS conc=$CONC turns=$TURNS agent_timeout=$AGENT_TIMEOUT mem_mb=$MEM_MB maxlen=$MAXLEN repo=$(git -C $REPO rev-parse --short HEAD) gym=$(git -C $GYM rev-parse --short HEAD) fuse_orphans_before=$FUSE0 load=$(cut -d' ' -f1 /proc/loadavg)"
+log "armed: tag=$TAG node=$EVAL_NODE gym_dir=$GYM ray=$RAY_HEAD model_cfg=$(basename $MODEL_CFG) prefix_cache=$PREFIX_CACHE prompt_mix=$PROMPT_MIX ck=$CK input=$ROWS repeats=$REPEATS conc=$CONC turns=$TURNS agent_timeout=$AGENT_TIMEOUT mem_mb=$MEM_MB maxlen=$MAXLEN repo=$(git -C $REPO rev-parse --short HEAD) gym=$(git -C $GYM rev-parse --short HEAD) fuse_orphans_before=$FUSE0 load=$(cut -d' ' -f1 /proc/loadavg)"
 
 if [ "$DRY" = 1 ]; then
   MODEL_URL=http://127.0.0.1:9/v1; log "DRY=1 — fleet 를 띄우지 않는다 (모델 주소 $MODEL_URL, 롤아웃은 모델 호출에서 실패한다)"
@@ -185,7 +195,9 @@ case "$PROMPT_MIX" in
   codex)    PO=$(po codex CodexAgent); PO_RANDOM=false ;;
   opencode) PO=$(po opencode OpenCodeAgent); PO_RANDOM=false ;;
   all)      PO=$(po codex CodexAgent; po opencode OpenCodeAgent; po openhands CodeActAgent); PO_RANDOM=true ;;
-  *) echo "PROMPT_MIX 는 codeact | codex | opencode | all"; exit 1 ;;
+  # 순서가 레시피와 같아야 한다 — Gym 은 `random.Random(instance_id).choice(overrides)` 로 고른다 (swe_agents/app.py). 순서가 다르면 과제의 틀이 바뀐다.
+  all_fixed) PO=$(po codex CodexAgent; po opencode OpenCodeAgent; po openhands CodeActAgent); PO_RANDOM=false ;;
+  *) echo "PROMPT_MIX 는 codeact | codex | opencode | all | all_fixed"; exit 1 ;;
 esac
 cat > $D/overrides.yaml <<YAML
 cache_dir: $NRL/gym_cache
@@ -232,6 +244,11 @@ if [ "$RAY_HEAD" = local ]; then
   # 주소 없이 ray.init() 을 부르면 이 노드에 이미 떠 있는 클러스터에 붙는다 (버전이 다르면 "Version mismatch" 로 죽는다, 2026-11-25).
   # 새 로컬 Ray 를 강제하고, 임시 디렉토리도 따로 둬 운영 클러스터의 /tmp/ray 를 건드리지 않는다.
   export RAY_ADDRESS=local RAY_TMPDIR=/tmp/gymlocal_ray_$$; mkdir -p $RAY_TMPDIR
+  # 첫 드라이버의 등록 응답은 미리 띄우는 워커 (CPU 수 = 220) 가 전부 등록될 때까지 미뤄진다 (Ray 2.56.1 `worker_pool.cc` 121 · 888 · 899).
+  # 60 초 안에 등록하지 못한 워커가 하나라도 있으면 그 수에 영영 닿지 못해 `ray.init()` 이 돌아오지 않는다 — 2026-11-25 `student_stub2` (main1) ·
+  # 12-01 `evalstart_dry2` (sub1, 218/220 등록) 가 이렇게 멈췄다. 운영 클러스터는 `ray start` 뒤의 재시도 고리가 이것을 흡수한다 (runs/ray_cluster.sh).
+  # 미리 띄우기를 끄면 기다리지 않고, 워커는 태스크가 올 때 뜬다.
+  export RAY_prestart_worker_first_driver=0 RAY_enable_worker_prestart=0
 fi
 export NEMO_GYM_EXTRA_ROOTS=$PLUGINS   # 모델 서버는 alpha 플러그인 (alpha_vllm_model_swe_8k.yaml)
 export RAY_DEDUP_LOGS=0   # 워커 로그 줄이 합쳐지면 (repeated Nx across cluster) 어느 노드 · 어느 과제의 줄인지 잃는다
@@ -283,6 +300,11 @@ wait $EVAL_PID; rc=$?; EVAL_PID=
 n_ok=$(wc -l < $D/rollouts.jsonl 2>/dev/null || echo 0); n_fail=$(wc -l < $D/rollouts_failures.jsonl 2>/dev/null || echo 0)
 log "eval rc=$rc (124 = 시간 한도 $BUDGET s) rollouts=$n_ok failures=$n_fail expected=$((ROWS * REPEATS)) seconds=$(( $(date +%s) - t0 ))$([ -e $D/MEM_STOP ] && echo " MEM_STOP: $(cat $D/MEM_STOP)")"
 kill $SAMPLER 2>/dev/null; SAMPLER=
+# 끝날 때 백엔드가 전부 살아 있었는가 — direct 설정은 롤아웃마다 해시로 백엔드를 고르므로 하나가 도중에 죽으면 약 1/8 이 오류로 끝나고 행은 남는다 (2026-12-01 검토)
+if [ "$FLEET_UP" = 1 ]; then
+  alive=0; for p in $PORTS; do curl -s -m 10 "http://127.0.0.1:$p/v1/models" | grep -qF "$CK" && alive=$((alive+1)); done
+  log "fleet at end: $alive/8 (모델 경로 일치)$([ "$alive" -eq 8 ] || echo " — 백엔드가 도중에 죽었다, 이 결과는 쓰지 않는다")"
+fi
 stop_env
 kill_containers
 stop_fleet
