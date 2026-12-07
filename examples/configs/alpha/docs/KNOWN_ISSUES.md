@@ -10,6 +10,14 @@ pre-train·SFT·벤치 쪽 사고는 Pai `examples/alpha/docs/KNOWN_ISSUES.md` �
 
 
 
+## 검증 에이전트의 모의 실행이 main1 에 bash 프로세스 약 14,000 개를 냈다 — PATH 앞에 둔 bash 가짜 `nvidia-smi` 가 셸 초기화에서 재귀 (2026-12-07 13:05 ~ 13:10, ✅ 원인 확인 · 정리됨 · GPU 미사용)
+
+- **증상**: M2 재측정 스크립트를 GPU 없이 모의 실행하던 독립 검증 에이전트가 main1 에 bash 프로세스 약 14,000 개를 만들었다 (load average 최대 약 15, 검증자의 보고). 13:17 에 프로세스 244 개 · load 3.5 로 돌아온 것을 확인했다. 그 시각 두 노드의 GPU 는 비어 있었고 도는 런 · 게이트는 없었다. Ray 클러스터 (raylet · GCS) 는 살아 있다.
+- **원인**: 이 컨테이너는 `BASH_ENV=/etc/bash.bashrc` 이고, 그 파일이 `/etc/shinit_v2` 를 읽으며, `shinit_v2` 12 줄이 `nvidia-smi -q -d COMPUTE` 를 부른다 (세 가지 모두 직접 확인). bash 스크립트로 만든 가짜 `nvidia-smi` 를 PATH 앞에 두면 가짜가 뜰 때마다 비대화형 bash 가 다시 `nvidia-smi` 를 불러 끝없이 갈라진다.
+- **대응**: 검증자가 가짜를 Python (`#!/usr/bin/python3 -I`) 으로 바꾸고 프로세스를 정리했다. 원인이 자명한 오류라 `problem-diagnosis` 절차는 밟지 않았다.
+- **교훈**: 가짜 실행 파일로 PATH 를 덮는 모의 실행은 bash 로 만들지 않는다 — `nvidia-smi` 뿐 아니라 셸 초기화가 부르는 명령은 모두 같다. 검증 에이전트에게 주는 지시문에 이 줄을 넣는다. `clean_run.sh` 아래에서는 `BASH_ENV` 가 지워져 해당하지 않는다.
+- **선행 사례** · **독립 검증**: 해당 없음 (자명한 오류 · 검증자 자신의 사고 보고).
+
 ## M2 게이트가 참조의 세 토큰 동률 (퇴화한 참조) 에서 FAIL · 참조 생성 프로세스는 저장 뒤 코어 덤프 — bf16 HF 참조가 서로 다른 세 로짓을 한 값으로 뭉갰다 (2026-12-07, 원인 ✅ 독립 검증 확인 · Megatron 정합은 미검증 · rc 139 는 증거 부족)
 
 - **증상**: `s8` 의 시작 체크포인트 `teacher_swe_e2e/hf_s6/hf_step_00035` 게이트 사슬이 `GATES FAIL: M2` (`$NRL_ROOT/gates/s6_step35/gate_M2.log`: 프롬프트 2 `next=115359 (HF 121) hf_max_ties=3 tokens (degenerate reference) cos=0.999978 KL(HF||mcore)=0.021981`). M1 · M4 · R1 은 통과. 그 앞 단계 M2ref 는 참조를 저장한 뒤 rc 139 로 끝났다 (이전 사슬 6 회는 rc 0). 컴퓨팅 세션 재생성 (12-04) 과 main1 보드 두 장 교체 뒤의 첫 사슬이고, 참조 forward 와 M2 는 바뀐 보드 (슬롯 0) 에서 돌았다.
