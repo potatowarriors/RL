@@ -68,6 +68,7 @@ python examples/configs/alpha/tools/analyze_rollout_logprob_gap.py <dir>/exp_*/t
 
 | 날짜 | 증상 | 원인 → 대응 |
 |---|---|---|
+| 12-07 | 시작 체크포인트 게이트 M2 가 `hf_max_ties=3 tokens (degenerate reference)` 로 FAIL, 참조 생성은 저장 뒤 rc 139 | bf16 HF 참조가 float32 로는 서로 다른 세 로짓 (한 간격 안) 을 한 값으로 뭉갰다 — Megatron 출력과 무관한 분기다. CPU bf16 forward 도 같은 현상이라 보드 탓이 아니다 → float32 CPU 참조 (`gates/<ckpt>/fp32ref/`) 로 어느 쪽이 움직였는지 보고, Megatron 정합은 로짓 저장 재측정 + `m2_fp32_judge.py` 로 잰다 (`docs/GATES.md` "S8" · KNOWN_ISSUES 12-07) |
 | 12-01 | `RAY_HEAD=local` (Gym 이 Ray 를 직접 띄움) 에서 `gym env start` 가 `ray.init()` 에서 돌아오지 않음 | Ray 2.56.1 은 첫 드라이버의 등록 응답을 미리 띄우는 워커 220 개가 전부 등록될 때까지 미룬다 — 60 초 안에 못 뜬 워커가 있으면 영영 멈춘다 → 실행기가 `RAY_prestart_worker_first_driver=0` 을 준다 (`docs/KNOWN_ISSUES.md` 12-01) |
 | 12-01 | 새 노드 (컨테이너 재생성 뒤) 에서 Pai fleet 가 20 분 넘게 준비되지 않음 | FlashInfer `gdn_prefill_sm90` JIT 캐시가 노드 홈 `~/.cache/flashinfer` 에 있어 사라진다. 첫 빌드는 nvcc 65 개가 NFS venv 헤더 open 에서 경합해 15 ~ 30 분 → 실행기의 30 분 준비 한도 전에 끝나는지 본다 (`docs/KNOWN_ISSUES.md` 12-01) |
 | 12-01 | SWE 롤아웃 결과에서 `per_turn_metrics` 가 빈 행을 "모델 호출 0 회" 로 셈 | 시간 초과 · 메모리 초과 · 비정상 종료 행은 모델이 수백 번 불렸어도 비어 있다 → 호출 여부 · 횟수는 `response.output` 의 항목으로 센다 (`docs/GATES.md` "S7") |
