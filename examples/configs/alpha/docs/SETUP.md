@@ -120,6 +120,7 @@ cd /home/work/vidsearch/repos/project_s/NeMo-RL/examples/configs/alpha/tools/app
 ### 5.1 재생성 전 점검 기록 (2026-11-24) — RL 쪽 복원 순서와 문서에 없던 것
 
 **2026-11-24 에 두 번 재생성해 이 순서로 복원을 마쳤다 — 실행 기록과 정정은 `project_s/RESTORE_AFTER_REBOOT.md` §7.11 (Pai 셋업이 torch 를 바꾼 사고 포함). Apptainer (4) 는 Pai 셋업 (1) 보다 먼저 한다.**
+2026-12-07 에도 같은 순서로 복원했다 (세션 재생성 8차, 38 분) — 기록은 같은 문서 §7.12. 재생성 직후 두 노드의 GPU 정체성을 직전 기록과 `diff` 한다 (통보 1 장 · 실측 2 장 교체).
 세션은 2026-10-01 00:21 에 만들어졌고 (NGC 25.05), 인프라가 Apptainer 용 세 설정을 적용해 다시 만든다. 재생성 전에 복원 코드를 읽고 지금 세션에서 확인한 내용이다.
 호스트 식별 · 주소 기록: `project_s/reboot_restore/logs/gpu_identity_{main1,sub1}_20261124_pre.txt` · `session_addresses_20261124_pre.txt`.
 
