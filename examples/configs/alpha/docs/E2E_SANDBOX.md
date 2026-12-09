@@ -634,6 +634,51 @@ alpha 에 걸리는 제약:
 
 제공되지 않아 만들어야 하는 것: 레시피 · `harbor_agent` 의 실패 마스킹 · 과제 이미지 빌드 경로 · 학습/검증 분할과 TB · NTC 겹침 검사 · 128K 에 맞춘 턴 수와 타임아웃. SWE 와 달리 "받아서 바로 돌리는" 경로가 아니다.
 
+### 8.1 재조사 (2026-12-09, 읽기 · CPU 만 — SWE `s8` 종료 뒤 착수 계획의 근거)
+
+조사 에이전트 넷의 보고를 옮겼다. 주 세션이 원본으로 다시 확인한 것: 고정 Gym · upstream main 의 `harbor_agent` 에 `mask_sample` 0 건 · upstream README 의 deprecated 문구 · `singularity.py` 의 "files are NOT auto-copied to /app" 주석과 실행 명령 · 고정 Gym 요청 스키마에 `reasoning_content` 없음 (`extra="forbid"`) · 이미지 전수 집계 파일 · NTC 겹침 집계 파일. 나머지는 에이전트가 읽은 값이다. 전수 집계와 확인 스크립트는 `$NRL_ROOT/p0_measure/term_e2e/survey_20261209/` 에 있다. 프론티어 값은 `FRONTIER.md` "Terminal E2E RL" 절.
+
+**upstream 변화 (NeMo-RL `upstream/main` `361b2c887` · Gym `origin/main` `180978fde`)**
+- Terminal E2E 학습 레시피는 여전히 없다. upstream `examples/` 의 terminal 설정 15 파일은 전부 단일 스텝 피벗 (`terminus_judge_string_only` · `terminal_multi_harness_*`) 이거나 오탐이다.
+- 새 경로가 있다: Gym `environment_servers/harbor` + 샌드박스 하니스 (`terminus_2_sandboxed_agent` 등, 최초 커밋 2026-10-21 `e93f44ead`). Gym 쪽 실패에 `mask_sample` 을 세운다. `harbor_agent` 는 2026-11-10 에 deprecated 됐다 (`7c79b157c`).
+- 새 경로를 alpha 가 지금 쓸 수 없는 이유: ① 릴리스에 없는 Gym main (10-21 이후) 과 NeMo-RL 11-04 이후 커밋 (`f91988b6c` · `65838729f`) 을 함께 요구한다 — alpha 는 Gym v0.6.0 고정 (올리면 `uv lock` 이 안 풀린다, vLLM 0.29 짝) · merge-base 08-12 ② `terminus_2_sandboxed_agent` 는 이전 턴을 텍스트로 다시 조립해 보내고 직전 턴 token ID 를 싣는 코드가 없다 ③ 이 경로의 학습 기록은 OpenCode · 영상 편집 과제의 1 step 스모크 하나다 (Terminus-2 + terminal 과제는 0) ④ Apptainer provider 의 exec 형태 (`instance://` + `--fakeroot`) 는 §5 리허설에서 실패한 형태다.
+- `harbor_agent` 의 v0.6.0 이후 커밋 29 개 가운데 실패 마스킹을 넣는 것은 없다. 이식 후보는 안정성 수정 `45a803455` (서버 기동 한도 설정) · `3ffe8d1eb` (실패한 기동의 컨테이너 정리) — 둘 다 `singularity.py` 만 고치고 고정 커밋에 `git apply --check` 단독 통과.
+- NeMo-RL upstream 의 마스킹 계열: `c30bbd4ff` (응답 최상위 `mask_sample` 도 읽음) · `36785812c` (`masked_reward_policy: exclude_infra`) · `6950d36a6` (`env.mask_sample_rules`, SingleController 경로). alpha 에는 없다.
+- 11-20 이후 새 릴리스 · 새 terminal 데이터셋은 없다 (Gym v0.7.0 10-12 · NeMo-RL v0.8.0 11-06 이 최신).
+
+**과제 데이터 전수 (Nemotron-Terminal-Synthetic-Tasks, 로컬 사본 = HF 최신 커밋)**
+
+| 항목 | 값 |
+|---|---|
+| 과제 수 | 254,697 (easy 44,964 · medium 203,749 · mixed 5,984) + easy 에 섞인 SWE-rebench 잔재 5 (못 씀). 도메인 11 |
+| 이미지 | `docker_image` 는 100% NVIDIA 내부 레지스트리 (`gitlab-master.nvidia.com:5005`, main1 에서 이름이 안 풀린다). **고유 이미지 9 개 · Dockerfile 9 종**, `FROM` 은 전부 공개 이미지 `ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest` 하나. data-science 이미지가 169,998 과제 (66.75%) |
+| 과제마다 다른 것 | `environment/files/` 뿐 (중앙 2 파일 · 2 KB, 없는 과제 5,471). Dockerfile 의 마지막 줄 `COPY files/ /app/` 로 들어간다 |
+| 채점 | `test.sh` 1 종. `set -e` 아래 `pip install pytest pytest-json-ctrf` → 과제별 `test_requirements.txt` 설치 (실패는 경고) → pytest → `reward.txt` 에 1/0. **이진, 부분 점수 없음.** 첫 pip 가 실패하면 보상 파일이 없다 |
+| 채점 때 이미지에 없는 패키지를 설치하는 과제 | 92,874 (36.5%) — psutil 19,770 · torch 19,584 · flask 15,884 등. pytest 둘 + 상위 20 패키지를 미리 구우면 94.7% 가 설치 없이 채점된다 |
+| 정답 풀이 | 0 / 254,697 (`solution/` 은 빈 디렉토리) |
+| 한도 · 자원 (과제 설정) | agent 900 s · verifier 900 s · `cpus=1, memory="2G"` 234,783 과제 · `cpus=5, memory="8G"` 19,914 과제 (model_training) |
+| 걸러야 할 후보 | 자리표시 이진 파일 (텍스트로 된 `.zip` · `.pt` 등) 을 가진 과제 약 21,307 · `environment/files/setup.sh` 를 과제 자료로 가진 과제 33 개 이상 (하니스가 기동 스크립트로 실행한다) · 패키지 설치가 과제 자체인 dependency_management 9,940 (롤아웃 중 외부망 필요) · 고정 포트를 여는 과제 (비율 미측정) |
+| alpha SFT 와의 겹침 | NTC 합성 궤적 139,695 행이 **전부** 이 풀에서 나왔다 (고유 과제 139,669). SFT 가 보지 않은 과제 115,028 (대부분 medium_20000). Terminal-Pivot-v1 (ATCB 630) 과는 0 건 겹친다 |
+
+**`harbor_agent` 를 그대로 쓰면 걸리는 것** (근거 줄은 조사 보고 — 고정 Gym `3045a793` · Harbor `9dddd797` 0.1.42)
+
+| # | 문제 | 내용 | 대응 (승인 대상) |
+|---|---|---|---|
+| 1 | 과제 파일이 컨테이너에 안 들어간다 | Singularity 환경은 `environment/files` 를 `/staging/env_files` 에 바인드만 한다. 과제별 `setup.sh` 가 `/app` 으로 복사해야 한다 (`singularity.py:287-292`). README 의 "copied during bootstrap" 과 어긋난다 | 과제 디렉토리 사본에 `setup.sh` 생성 + `task.toml` 의 `docker_image` 를 로컬 `.sif` 경로로 (레지스트리 불필요) |
+| 2 | 이미지에 하니스 의존이 없다 | 컨테이너 안 실행 서버가 python3 + uvicorn + fastapi + pydantic 을, Terminus-2 가 tmux (+ asciinema) 를 요구한다. 없으면 기동 실패 또는 셋업 중 네트워크 설치 | 이미지 9 종에 하니스 의존 · pytest 계열을 구워 넣는다 (Apptainer def 빌드 — 우리 세션에서 되는지 미시험) |
+| 3 | `interleaved_thinking: true` (README 권장) → 2 번째 턴부터 422 | Gym 0.6.0 chat 요청 모델이 assistant 의 `reasoning_content` 를 거부한다 (CPU 실행 확인). 재시도 소진 뒤 1 턴짜리 궤적이 오류 표지 없이 채점된다 (종단 미확인) | `interleaved_thinking: false` (다음 턴 프롬프트는 직전 턴의 실제 토큰으로 앞부분을 갈아 끼우므로 이전 사고가 남는다 — 판독, 미실행) 또는 Gym 패치 |
+| 4 | 실패 마스킹 없음 | 빈 output (기동 · 셋업 · 첫 턴 실패) → `no generation data` → 배치 재수집 3 회 뒤 실패 누적. 비지 않은 실패 (시간 초과 · 문맥 초과 · 메모리 초과 · 채점 실패) 는 보상 0 표본으로 학습된다. 채점 인프라 실패와 진짜 오답이 구분되지 않는다 | Gym 패치 (`gym_patches/0005~`): `instance_config.mask_sample` + 빈 궤적 재실행 (SWE 패치 0003 · 0004 와 같은 자리) |
+| 5 | 생성 상한에서 잘린 턴 뒤 관측 누락 | `finish_reason == "length"` 면 직전 턴 ID 갱신 전에 예외 → 재요청 프롬프트에서 직전 터미널 출력이 빠진다 (합성 토큰으로 CPU 실행 확인). 연속성 assert 는 통과한다 | 4 번 패치에 포함 |
+| 6 | 호스트 network 공유 | 컨테이너가 `--net` 없이 뜬다. 같은 과제의 롤아웃 여러 개가 고정 포트를 열면 서로 충돌하고, 컨테이너 명령이 호스트 loopback 서비스에 닿는다. 새 network namespace 는 인프라 설정이 막는다 (결정 74) | 포트를 여는 과제를 정적으로 걸러 낸다 (비율 미측정) |
+| 7 | 프롬프트 구조가 SFT 와 다르다 | 고정 Harbor 는 user 한 개에 지시문 + 과제를 넣는다 (md5 `ba17c24c`). alpha SFT (NTC) 는 system + user 로 나뉘고 지시문 한 문장이 다르다 (md5 `fa616539`). 응답 JSON 스키마는 같다 | Harbor 그대로 (TB 평가와 같은 harness) 또는 SFT 형식으로 맞추는 하위 클래스 — 결정 대상 |
+| 8 | README 의 `enable_chunked_prefill: false` | alpha 는 켬 + `max_num_batched_tokens: 16384`. 그대로 끄면 검사기 ERROR. SWE 다중 턴은 켠 채 돌았다 | 켠 채로 두고 스모크에서 확인 |
+| 9 | 롤아웃마다 과제 디렉토리 전체를 훑는다 | alias 디렉토리 항목 수 × 4 회 존재 확인 (NFS) | alias 하나의 과제 수를 작게 나눈다 |
+| 10 | 기동 안정성 | 서버 대기 60 초 고정 · 실패한 기동을 정리하지 않고 재시도 | upstream `45a803455` · `3ffe8d1eb` 이식 |
+
+이 표로 §8 본문의 문장 가운데 바뀌는 것: "빈 결과에서 step 을 죽인다" 는 재수집 3 회 뒤 실패 누적이다 · "Dockerfile 로 다시 빌드 (docker + 레지스트리 필요)" 는 이미지 9 종 + 로컬 `.sif` 경로면 레지스트리가 필요 없다 · "Harbor 판의 프롬프트가 어느 쪽인지 미확인" 은 해소 (서로 다르다) · README 학습 요구는 406 ~ 496 행이다 · README 의 "필수 Gym 패치" (`/tokenize` 의 `chat_template_kwargs`) 는 v0.6.0 에 이미 있다.
+
+**미확인 · 미측정**: 종단 실행 전부 (컨테이너 · Ray · GPU) · Harbor 0.1.42 의존성이 Gym 0.6.0 고정과 풀리는지 (harbor venv 미설치) · 이미지 9 종의 Apptainer 빌드 · alpha 의 과제 통과율과 보상이 갈리는 과제 비율 · 포트를 여는 과제 비율 · 턴당 생성 상한 잘림 빈도 · R3 를 켠 harbor 경로 (하니스가 `routed_experts` 를 넘기는 것은 판독) · TMax 과제의 `harbor_agent` 호환.
+
 ## 9. 열린 결정
 
 | # | 결정 | 권고 | 시점 |
@@ -646,7 +691,7 @@ alpha 에 걸리는 제약:
 | 6 | 빈 롤아웃 처리 | upstream 수정 여부 확인 → 없으면 본체 패치 (별도 커밋 · 독립 검토) | 스모크 전 |
 | 7 | 세션 단위 적용이 안 될 때 노드 전체 적용 수용 | 인프라 답을 본 뒤 | 인프라 답 |
 | 8 | gpu06 `alpha-eval` 의 리허설 산출물 삭제 | 시험 세션 결과와 대조한 뒤 | 시험 세션 뒤 |
-| 9 | Terminal E2E 착수 여부 · 환경 | 제공 경로는 `harbor_agent` 하나이고 레시피 · 이미지 · 실패 마스킹을 만들어야 한다 (§8). SWE 를 먼저 하고 그 뒤에 설계 보고 | SWE 뒤 |
+| 9 | Terminal E2E 착수 여부 · 환경 | 제공 경로는 `harbor_agent` 하나이고 레시피 · 이미지 · 실패 마스킹을 만들어야 한다 (§8). SWE 를 먼저 하고 그 뒤에 설계 보고. **2026-12-09: 재조사 (§8.1) 뒤 착수 계획을 보고했다 — 환경 경로 · 과제 출처 · 시작 체크포인트 · 프롬프트 형식 · CPU 준비 착수는 사용자 결정 대기 (`STATUS.md` "진행 중" 첫 행)** | 지금 |
 
 ## 10. 산출물
 
