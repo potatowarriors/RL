@@ -120,14 +120,14 @@ cd /home/work/vidsearch/repos/project_s/NeMo-RL/examples/configs/alpha/tools/app
 ### 5.1 재생성 전 점검 기록 (2026-11-24) — RL 쪽 복원 순서와 문서에 없던 것
 
 **2026-11-24 에 두 번 재생성해 이 순서로 복원을 마쳤다 — 실행 기록과 정정은 `project_s/RESTORE_AFTER_REBOOT.md` §7.11 (Pai 셋업이 torch 를 바꾼 사고 포함). Apptainer (4) 는 Pai 셋업 (1) 보다 먼저 한다.**
-2026-12-07 에도 같은 순서로 복원했다 (세션 재생성 8차, 38 분) — 기록은 같은 문서 §7.12. 재생성 직후 두 노드의 GPU 정체성을 직전 기록과 `diff` 한다 (통보 1 장 · 실측 2 장 교체).
+2026-12-07 에도 같은 순서로 복원했다 (세션 재생성 8차, 38 분) — 기록은 같은 문서 §7.12. 2026-12-09 (9차, 호스트 드라이버 580.196.11) 는 compat 링크 단계 (2) 와 sub1 DNS 우회가 더 필요했다 — §7.13. 재생성 직후 두 노드의 GPU 정체성을 직전 기록과 `diff` 한다 (통보 1 장 · 실측 2 장 교체).
 세션은 2026-10-01 00:21 에 만들어졌고 (NGC 25.05), 인프라가 Apptainer 용 세 설정을 적용해 다시 만든다. 재생성 전에 복원 코드를 읽고 지금 세션에서 확인한 내용이다.
 호스트 식별 · 주소 기록: `project_s/reboot_restore/logs/gpu_identity_{main1,sub1}_20261124_pre.txt` · `session_addresses_20261124_pre.txt`.
 
 | # | 단계 (노드마다) | 근거 · 주의 |
 |---|---|---|
 | 1 | Pai 공통 복원 — `RESTORE_AFTER_REBOOT.md` §7.3 (기동 형태는 §7.9-21) | 28 ~ 45 분/노드. 세션에서 `sudo -n` 가능 (11-24 확인) |
-| 2 | **`Pai …/eval_sft/restore_bench_env.sh` 를 두 노드 모두** | RL 런타임이 여기에 의존한다 — `$NRL_ROOT/env.sh` 의 `LD_LIBRARY_PATH` 가 `/usr/local/cuda/compat/lib.real` 을 쓰고, 그 디렉토리의 `libcuda.so.1 → 595.91.07` 은 이 스크립트가 sudo 로 넣는다 (이미지 기본은 575, 호스트 드라이버 535.230.02). 위 "전부 NFS 라 재설치가 필요 없다" 는 이 한 가지를 빼고 맞다. 빠졌을 때의 증상은 시험하지 않았다 |
+| 2 | **`Pai …/eval_sft/restore_bench_env.sh` 를 두 노드 모두** | RL 런타임이 여기에 의존한다 — `$NRL_ROOT/env.sh` 의 `LD_LIBRARY_PATH` 가 `/usr/local/cuda/compat/lib.real` 을 쓰고, 그 디렉토리의 `libcuda.so.1 → 595.91.07` 은 이 스크립트가 sudo 로 넣는다 (이미지 기본은 575). 위 "전부 NFS 라 재설치가 필요 없다" 는 이 한 가지를 빼고 맞다. **호스트 드라이버가 이미지 compat 보다 새것이면 (2026-12-09 부터 580.196.11) 바로 뒤에 `project_s/reboot_restore/compat_link_fix.sh` 를 돌린다** — NGC shinit 이 `/usr/local/cuda/compat/lib` 링크를 만들지 않아 libcuda 595 와 호스트 JIT 580 이 섞인다 (첫 cuDNN 사용에서 SIGSEGV). 그 뒤 `compat_consistency_all.sh <tag>` 가 4 PASS 인지 본다 (CPU, 수 초). 교체 전 노드의 `clean_run.sh` 환경은 JIT 575 + libcuda 580 으로 어긋난다 (`KNOWN_ISSUES.md` 12-09) |
 | 3 | 호스트 확인 — GPU UUID 를 위 기록과 대조, `getent hosts main1 sub1` | 이름과 물리 호스트가 바뀔 수 있다 (`RESTORE` §7.10-25). **인프라 설정은 호스트 단위라, 다른 호스트에 놓이면 세 설정이 없을 수 있다** — 4 의 수용 시험이 가려 준다 |
 | 4 | Apptainer — `tools/apptainer/acceptance.sh $NRL_ROOT/apptainer_test/alpine_145.sif` → `setup_session.sh` → 같은 수용 시험 | 기본 시험 이미지 `alpine.sif` 는 1.5.5 로 만든 것이라 7 단계 실패의 원인이 섞인다 → 1.4.5 로 만든 `alpine_145.sif` 를 인자로 준다. `--pid-mode bindproc` 는 승인 뒤에 (`E2E_SANDBOX.md` §9 의 4) |
 | 4b | Gym 패치 확인 — `tools/apply_gym_patches.sh check` (종료 0 이어야 한다. 두 체크아웃이 NFS 라 보통 그대로 남아 있고, 새로 클론했으면 인자 없이 실행해 적용한다) | Gym v0.6.0 에 얹는 upstream 수정 (`gym_patches/README.md`, 결정 79). 빠지면 SWE 롤아웃의 결과 조립이 500 으로 죽는다 |

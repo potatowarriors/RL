@@ -10,6 +10,42 @@ pre-train·SFT·벤치 쪽 사고는 Pai `examples/alpha/docs/KNOWN_ISSUES.md` �
 
 
 
+## 호스트 GPU 드라이버가 580.196.11 로 오른 뒤 복원 체인의 mock 스모크가 8 rank 모두 SIGSEGV — libcuda 595 와 JIT 컴파일러 580 이 한 프로세스에 섞였다 (2026-12-09 15:07, ✅ 독립 검증 확인 · 수정 15:41 · main1 스모크 통과 15:46 · sub1 복원 진행 중)
+
+복원 기록 전문과 로그 경로는 `project_s/RESTORE_AFTER_REBOOT.md` §7.13 이 정본이다. 여기에는 RL 런타임에 필요한 것만 둔다.
+
+- **증상**: 세션 재생성 9차 (보안 패치, 호스트 드라이버 535.230.02 → 580.196.11) 뒤 main1 의 Pai mock 스모크가 첫 학습 step 직전에 죽었다 (`rc=1 iters=0 saved=0`). 8 rank 의 스택이 같다 — TE `nvte_rmsnorm_fwd` → `cudnnCreate` → `libcudahook(cuModuleLoadData)` → `compat/lib.real/libcuda.so.595.91.07` → `/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1(__cuda_CallJitEntryPoint)` (호스트 580.196.11). 앞 단계 (핀 체크리스트 · `restore_bench_env.sh` · validate) 는 JIT 를 타지 않아 통과했다.
+- **원인**: 이미지의 `/etc/shinit_v2` 는 이미지 compat (575.51.03) 로 CUDA 초기화가 될 때만 `/usr/local/cuda/compat/lib → lib.real` 링크를 만든다. 호스트 535 에서는 됐고, 580 에서는 575 가 드라이버보다 낡아 실패한다 (`_CUDA_COMPAT_STATUS=… cuInit()=803`). 복원 절차는 평소대로 `lib.real` 을 595.91.07 로 바꿨고, Backend.AI `libcudahook` (`/etc/ld.so.preload`) 은 compat 가 커널 모듈보다 새것이면 compat libcuda 를 쓴다. libcuda 는 JIT 컴파일러 · NVVM · 보조 라이브러리를 이름으로 여는데, 링크가 없어 이미지 `LD_LIBRARY_PATH` 와 ld.so.cache 어디에도 `lib.real` 이 없다 → 호스트 580 판이 잡히고 595 보조 라이브러리 (gpucomp · tileiras · pkcs11-openssl3 · nvvm70) 는 풀리지 않는다. `cudnnCreate` 는 호출마다 PTX 를 JIT 하므로 첫 cuDNN 사용에서 죽는다.
+- **RL 런타임은 어디가 어긋났나**: `$NRL_ROOT/env.sh` 가 `LD_LIBRARY_PATH` 에 `lib.real` 을 직접 두므로 compat 교체를 마친 노드의 `clean_run.sh` 환경은 595 한 세트로 일관됐다 (main1, 수정 전에도 CPU 검사 PASS). 교체 전 노드는 반대로 어긋난다 — sub1 은 `lib.real` 이 575 라 훅이 호스트 580 을 쓰는데 JIT 는 575 가 잡힌다 (CPU 검사 FAIL 3 건). `ray_cluster.sh` 의 `compat_ok` 가드가 그 상태의 기동을 막는다.
+- **대응** (사용자 승인 2026-12-09 "595 한 세트로 복원"): compat 595 교체 **뒤에** `cd /usr/local/cuda/compat && ln -sfn lib.real lib` + `sudo ldconfig` (`project_s/reboot_restore/compat_link_fix.sh` — `lib.real` 이 595 가 아니면 거부). `/etc/ld.so.conf.d/00-cuda-compat.conf` 가 이 경로를 맨 먼저 읽어 캐시의 compat 항목 10 개가 호스트 항목보다 앞에 선다 → 환경을 비운 프로세스도 595 를 쓴다. `lib.real` 안의 링크는 변하지 않았다. 세션을 다시 만들면 사라지므로 복원 체인의 단계로 넣었다 (`reboot_restore/logs/post_setup_chain_20261209b.sh` 2b ~ 2d). 공용 스크립트 (`restore_bench_env.sh`) 에 넣는 것은 결정 대기.
+- **검증** (원자료 `project_s/reboot_restore/logs/jit_probe_20261209/`):
+
+  | 시험 | 수정 전 | 수정 뒤 |
+  |---|---|---|
+  | CPU 일관성 검사 (`compat_consistency_check.py`, 4 환경) main1 | Pai 셸 FAIL 6 · `env -i` FAIL 6 · RL policy PASS · RL vLLM PASS | 4/4 PASS |
+  | 1 GPU JIT 탐침 (`cuda_jit_probe.py`, 캐시 끔) main1 Pai 셸 | rc 139 × 2 (`cuModuleLoadData` 단독 · `cudnnCreate` 경로), 스모크와 같은 스택, `cuDriverGetVersion` 13020 | rc 0, 13020, 매핑된 JIT `lib.real/…ptxjitcompiler.so.595.91.07` |
+  | 같은 탐침 `env -i` · RL policy venv · RL vLLM venv (`clean_run.sh`) | — | 셋 다 rc 0, 13020 |
+  | 대조: sub1 교체 전 이미지 환경 (libcuda 580 + JIT 580) | rc 0, 13000 — 580 JIT 단독 결함이 아니다 | — |
+  | mock 스모크 (8 GPU GBS 8, 명령 · 기준은 12-07 과 같음) main1 | SIGSEGV 8/8 | rc 0, 12.01052 → 12.01263 (12-07 과 일치), 저장 성공, SIGSEGV 0 |
+
+  수정 전후에 바뀐 것은 링크와 캐시뿐이므로 glibc `2.39-0ubuntu8.13` (셋업의 apt 가 올림) 은 원인이 아니다.
+- **미측정**: 드라이버 580 + 사용자 공간 595 에서 MoE · EP all-to-all · NCCL cu13 · vLLM 롤아웃 · FlashInfer/Triton 커널. mock 스모크는 `0 mlp layers` 라 이 경로를 타지 않는다. 다음 RL 런의 첫 step 판정 (G1 · KL) 이나 Pai 실모델 EP8 재개 게이트가 맡는다.
+- **교훈**: ① 드라이버 사용자 공간은 한 세트로만 쓴다 — libcuda 만 바꾸는 우회 (`jit595` 디렉토리처럼 일부만 앞세우는 것 포함) 는 호스트 드라이버가 바뀌면 조용히 섞인다. ② 복원 체인에 CPU 일관성 검사를 둔다. 수 초짜리 검사가 있었다면 28 분 셋업 뒤의 8 GPU 스모크 전에 잡혔다. ③ JIT 를 재는 시험은 `CUDA_CACHE_DISABLE=1` 로 돌린다 — `~/.nv/ComputeCache` 가 같은 모듈의 JIT 를 건너뛰게 한다 (스모크 뒤 28 개 파일이 생겼다).
+- **선행 사례**: Pai `examples/alpha/docs/KNOWN_ISSUES.md` 2026-09-07 "compat 스왑이 절반만 적용" — 같은 스택, 그때는 `lib.real` 안의 JIT 링크가 570 이었다. upstream: NVIDIA CUDA forward compatibility 문서 — `cuda-compat-12-9` 는 드라이버 535 에 "C" · 580 에 "X", `cuda-compat-13-2` 는 둘 다 "C"; compat 디렉토리는 한 세트로 경로에 둔다. 프론티어 모델 · Nemotron 3 Ultra: 해당 없음 (호스트 드라이버 · 컨테이너 런타임).
+- **독립 검증** (Opus 5.5 · xhigh, 블라인드 2 단계): 1 단계에서 검증자가 증상만으로 같은 원인을 세웠다. 2 단계 판정 **확인 — 원인은 확인, 충분성은 GPU 시험 대상**. 반론 · 정정: ① 595 보조 라이브러리 미해결이 진단에 빠져 있었다 (`jit595` 우회로는 12-07 상태가 되지 않는다) ② glibc 8.13 차이를 GPU 시험으로 닫아야 한다 (위 표로 닫음) ③ 훅은 `LD_PRELOAD` 가 아니라 `/etc/ld.so.preload` 라 `env -i` 로도 빠지지 않는다 ④ 체인에 넣은 기록 줄의 주석이 틀렸다 ⑤ sub1 RL 런타임이 교체 전에 어긋나 있다. 검증 계획의 보완 (캐시 끄기 · 버전 단언 · `env -i` 군 · sub1 대조) 은 탐침에 반영했다.
+
+## sub1 에서 외부 이름이 풀리지 않아 복원이 막혔다 — sub1 물리 호스트의 systemd-resolved 가 상류 해석에 실패, 도커 내장 DNS 와 사이트 DNS 는 정상 (2026-12-09 14:35 ~, 🔶 고장 위치 독립 검증 확인 · 호스트 안의 원인 미확인 · 우회 적용 15:37 · 인프라 복구 대기)
+
+전문 · 측정 원자료 · 인프라 확인 항목은 `project_s/RESTORE_AFTER_REBOOT.md` §7.13 "사고 A" 가 정본이다.
+
+- **증상**: 세션 재생성 뒤 sub1 의 apt · wget · pip 가 `Temporary failure resolving`. sub1 의 `127.0.0.11` 이 외부 이름에 약 1 ms 만에 SERVFAIL (UDP · TCP · A · AAAA 100%). 내부 이름 (main1 · sub1) 과 IP 직접 접속은 정상. main1 은 같은 시각 정상. 12-07 에는 같은 물리 호스트에서 실패 0 건.
+- **원인**: 질의 경로는 `컨테이너 → 127.0.0.11 (dockerd) → 호스트 netns 의 systemd-resolved → 상류` 다. 도커는 resolved 까지 정상으로 전달한다 — resolved 만 합성하는 이름 (`_outbound` · `_gateway`) 이 sub1 에서도 답이 오고, 질의 중 컨테이너 밖으로 나간 :53 패킷은 0 이다 (양성 대조 있는 캡처). 사이트 DNS `203.248.116.7` 은 sub1 에서 직접 물으면 0.5 ms 에 답한다. 실패하는 것은 sub1 물리 호스트 (`bai-a9`) 의 resolved 가 상류로 해석하는 단계다. resolved 안의 원인 (상류 항목 · 호스트 OUTPUT 필터 · 링크 바인딩 · DoT) 은 컨테이너에서 볼 수 없다 — 실패 응답을 도커가 자기 SERVFAIL 로 바꿔 사유가 지워진다.
+- **대응** (사용자 승인 2026-12-09, 우회): sub1 `/etc/resolv.conf` 둘째 줄에 `nameserver 203.248.116.7` (첫째 `127.0.0.11` 유지 — 순서를 뒤집으면 내부 이름이 깨진다). bind mount 라 제자리 쓰기로만 고친다 (`reboot_restore/logs/dns_sub1_20261209/apply_ns_fallback.sh apply|revert|status`, 백업 `resolv.conf.sub1.orig`). 적용 뒤 glibc 경로 외부 이름 5/5 해석 · main1 · sub1 유지 · curl · git · pip 내려받기 통과. 세션을 다시 만들면 사라진다. **인프라가 호스트를 고치면 `revert` 한다.**
+- **우회의 한계**: Node `dns.resolve*` (c-ares) 는 SERVFAIL 에서 다음 서버로 넘어가지 않아 그대로 실패한다 (`dns.lookup` 은 glibc 라 된다). musl (Alpine 계열 과제 컨테이너) 은 두 서버에 동시에 물어 내부 이름에 경쟁 조건이 생긴다 — 과제 컨테이너가 main1 · sub1 이름을 쓸 때만 문제다. 이 주소는 같은 사이트의 다른 서버 기록에서 얻은 것이라 사이트가 바꾸면 조용히 무효가 된다.
+- **교훈**: 복원의 첫 단계에서 두 노드 `getent hosts github.com` 을 본다. 한 노드만 실패하면 그 호스트의 문제다. "상위 DNS 문제" 처럼 고장 난 단계를 가리지 않는 표현을 쓰지 않는다.
+- **선행 사례**: moby — 호스트 resolv.conf 가 루프백 리졸버면 내장 DNS 가 호스트 netns 에서 그 리졸버로 전달한다. 같은 증상의 이슈는 찾지 못했다 (검색어 "docker embedded DNS 127.0.0.11 SERVFAIL immediately external names after host reboot"). 프론티어 모델 · Nemotron 3 Ultra: 해당 없음 (호스트 네트워크).
+- **독립 검증** (Opus 5.5 · xhigh, 블라인드 2 단계 × 2 회): 1 회차 판정 **반박 (기전)** — 첫 진단 "도커 내장 DNS 의 상위 전달 실패" 는 틀렸고, 반증 시험으로 낸 DoH 우회는 모든 후보에서 성공해 변별력이 없었다. 진단을 고쳐 새 검증자에게 맡긴 2 회차 판정 **확인 (고장 위치)**. 남은 반론: 사이트 쪽 배제는 `203.248.116.7` 한 대에만 성립한다 (`bai-a9` 가 다른 죽은 서버를 가리킬 가능성) · 12-07 에도 질의가 resolved 를 거쳤는지 기록이 없다.
+
 ## 검증 에이전트의 모의 실행이 main1 에 bash 프로세스 약 14,000 개를 냈다 — PATH 앞에 둔 bash 가짜 `nvidia-smi` 가 셸 초기화에서 재귀 (2026-12-07 13:05 ~ 13:10, ✅ 원인 확인 · 정리됨 · GPU 미사용)
 
 - **증상**: M2 재측정 스크립트를 GPU 없이 모의 실행하던 독립 검증 에이전트가 main1 에 bash 프로세스 약 14,000 개를 만들었다 (load average 최대 약 15, 검증자의 보고). 13:17 에 프로세스 244 개 · load 3.5 로 돌아온 것을 확인했다. 그 시각 두 노드의 GPU 는 비어 있었고 도는 런 · 게이트는 없었다. Ray 클러스터 (raylet · GCS) 는 살아 있다.
