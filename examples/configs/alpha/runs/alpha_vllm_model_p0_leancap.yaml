@@ -1,0 +1,20 @@
+# Lean 전용 Gym 모델 서버 인스턴스 — 모든 요청의 생성 상한을 고정한다 (`mixed_pool_profile.sh` `LEAN_CORR_CAP=1`).
+# `proof_refinement_agent` 는 교정 턴 요청에 생성 상한을 싣지 않는다 (Responses 요청에 없는 `max_tokens` 키만 옮긴다, Gym 0.6.0).
+# 상한 없는 요청은 문맥 한도 (131,072) 까지 생성한다 — 끝맺지 못하는 답 하나가 롤아웃 하나를 수십 분 잡는다.
+# `sampling_overrides` 는 이 인스턴스가 엔진에 보내는 모든 요청에 덮어쓴다 (`alpha_vllm_model/app.py`) → 첫 턴 · 교정 턴 모두 같은 값이 된다.
+# 첫 턴의 행 상한이 이 값과 같을 때만 쓴다 (실행기가 확인한다). 다른 풀은 `alpha_vllm_model_p0_rowcap.yaml` 의 `policy_model` 을 쓴다.
+# 그 밖의 값은 `policy_model` 과 같아야 한다 (실행기의 설정 대조가 본다).
+policy_model_lean:
+  responses_api_models:
+    alpha_vllm_model:
+      entrypoint: app.py
+      base_url: ${policy_base_url}
+      api_key: ${policy_api_key}
+      model: ${policy_model_name}
+      return_token_id_information: false
+      uses_reasoning_parser: true
+      uses_interleaved_reasoning: true
+      chat_template_kwargs: null
+      extra_body: null
+      sampling_overrides:
+        max_tokens: 32768

@@ -126,6 +126,9 @@ def cmd_extract_pools(args):
     """복원 블렌드에서 미학습 환경의 고유 행을 뽑는다 (IPI · Lean · python 도구 수학) + HF 에만 있는 IPI 행."""
     os.makedirs(args.out, exist_ok=True)
     rows = collections.defaultdict(dict)       # 풀 → {프롬프트 키: 행}
+    # 풀 → {프롬프트 키: {원천 블렌드: 줄 수}} — 공개 블렌드는 어려운 행을 여러 번 넣었다. 블렌드마다 따로 적는다:
+    # 여러 블렌드의 합으로 가중하면 실제로 있는 어느 블렌드의 구성과도 맞지 않는다 (2 회차 독립 검토).
+    mult = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
     seen = collections.defaultdict(collections.Counter)  # 풀 → {원천 파일: 줄 수}
     for rel, agents in EXTRACT_SOURCES:
         needles = [a.encode() for a in agents]
@@ -138,7 +141,9 @@ def cmd_extract_pools(args):
                 if pool is None:
                     continue
                 seen[pool][rel] += 1
-                rows[pool].setdefault(prompt_key(row["responses_create_params"]["input"]), row)
+                key = prompt_key(row["responses_create_params"]["input"])
+                mult[pool][key][rel] += 1
+                rows[pool].setdefault(key, row)
         print(f"읽음 {rel}: " + ", ".join(f"{p} {seen[p][rel]}" for p in sorted(set(agents.values()))), flush=True)
     # python 도구 수학: Math-v2 복원본에서 공개 블렌드와 프롬프트가 같은 행은 뺀다 (두 풀이 겹치지 않게)
     dup_v2 = set(rows["pymath_v2"]) & set(rows["pymath"])
@@ -169,7 +174,9 @@ def cmd_extract_pools(args):
         path = os.path.join(args.out, f"{pool}.jsonl")
         h = hashlib.sha256()
         with open(path, "w") as out:
-            for row in rows[pool].values():
+            for key, row in rows[pool].items():
+                if pool != "ipi_hf":  # `_mult_src`: 이 행 (같은 프롬프트) 이 원천 블렌드마다 나온 줄 수 — 고유 행 균등 추정과 블렌드별 가중 추정을 같이 낸다
+                    row = dict(row, _mult_src=dict(mult[pool][key]))
                 line = json.dumps(row, ensure_ascii=False)
                 h.update(line.encode())
                 out.write(line + "\n")
@@ -245,13 +252,15 @@ def sample_indices(total, n, seed, pool):
 
 def cmd_build_input(args):
     os.makedirs(args.out, exist_ok=True)
-    manifest = {"seed": args.seed, "n": args.n, "cap": args.cap, "ignore_row_cap": args.ignore_row_cap, "pools": {}}
+    n_over = {k: int(v) for k, v in (x.split("=", 1) for x in args.n_override or [])}
+    manifest = {"seed": args.seed, "n": args.n, "n_override": n_over, "cap": args.cap, "ignore_row_cap": args.ignore_row_cap, "pools": {}}
     for pool in args.pools:
         kind, path, agent = POOLS[pool]
         if not os.path.exists(path):
             sys.exit(f"ERROR: {pool} 의 원천 {path} 가 없다")
         total = sum(1 for _ in iter_pool(pool))
-        want = set(sample_indices(total, args.n, args.seed, pool))
+        n_pool = n_over.get(pool, args.n)
+        want = set(sample_indices(total, n_pool, args.seed, pool))
         out_path = os.path.join(args.out, f"{pool}.jsonl")
         agents = collections.Counter()
         row_caps = collections.Counter()
@@ -300,12 +309,20 @@ def prompt_key(messages):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
 
 
+def tools_signature(functions):
+    """도구 정의의 서명 — 이름 · 설명 · strict 값 · 매개변수 스키마 (모델이 프롬프트에서 보는 것 전부). 입력 행 (Responses 형식) 과 모델 서버가 엔진에 보낸 요청 (chat 형식) 에 같은 함수를 쓴다."""
+    canon = [[f.get("name"), f.get("description"), f.get("strict"), f.get("parameters")] for f in functions]
+    return hashlib.sha256(json.dumps(canon, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+
+
 class _Stub(BaseHTTPRequestHandler):
     log_path = None
     lock = threading.Lock()
     reply = "stub answer"
     answers = {}  # prompt_key → {"n_assistant_base": int, "steps": [{"content", "tool_calls", "finish_reason"}]}
     answers_tag = ""
+    served = 0
+    fake_metrics = None  # {"running": n, "tokens": n} — 정체 감시 시험용으로 고정한 값. None 이면 실제 요청 수에서 낸다
 
     def log_message(self, *a):  # noqa: D102 — 요청마다 stderr 에 찍지 않는다
         pass
@@ -321,6 +338,16 @@ class _Stub(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         if self.path.rstrip("/").endswith("/models"):
             self._send(200, {"object": "list", "data": [{"id": "alpha", "object": "model", "max_model_len": 131072}]})
+        elif self.path.rstrip("/").endswith("/metrics"):
+            fm = self.fake_metrics or {"running": 0, "tokens": self.served * 5}
+            body = (f'vllm:generation_tokens_total{{model_name="alpha"}} {float(fm["tokens"])}\n'
+                    f'vllm:num_requests_running{{model_name="alpha"}} {float(fm["running"])}\n'
+                    f'vllm:num_requests_waiting{{model_name="alpha"}} 0.0\n').encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self._send(404, {"error": "not found"})
 
@@ -336,6 +363,11 @@ class _Stub(BaseHTTPRequestHandler):
                 type(self).answers = table
                 type(self).answers_tag = body.get("tag") or ""
             self._send(200, {"loaded": len(table), "tag": self.answers_tag})
+            return
+        if self.path.rstrip("/").endswith("/admin/metrics"):  # 정체 감시 시험: {"running": n, "tokens": n} 로 고정 · null 이면 해제
+            with self.lock:
+                type(self).fake_metrics = body.get("fake")
+            self._send(200, {"fake": self.fake_metrics})
             return
         if not self.path.rstrip("/").endswith("/chat/completions"):
             self._send(404, {"error": f"stub: unsupported path {self.path}"})
@@ -372,11 +404,13 @@ class _Stub(BaseHTTPRequestHandler):
             "top_p": body.get("top_p"), "n_messages": len(msgs), "roles": [m.get("role") for m in msgs][-4:],
             "n_tools": len(tools), "tool_choice": body.get("tool_choice"), "parallel_tool_calls": body.get("parallel_tool_calls"),
             "strict_tools": sum(1 for t in tools if isinstance((t.get("function") or {}).get("strict"), bool)),
+            "tools_sig": tools_signature([t.get("function") or {} for t in tools]) if tools else None,
             "other_keys": sorted(k for k in body if k not in ("model", "messages", "max_tokens", "temperature", "top_p", "tools", "tool_choice", "parallel_tool_calls")),
             "key": prompt_key(msgs)[:12],
             "user_head": next((_text(m.get("content"))[:48] for m in reversed(msgs) if m.get("role") == "user"), ""),
         }
         with self.lock, open(self.log_path, "a") as f:
+            type(self).served += 1
             f.write(json.dumps(rec) + "\n")
         self._send(200, {
             "id": f"chatcmpl-stub-{int(time.time() * 1e6)}", "object": "chat.completion", "created": int(time.time()), "model": body.get("model") or "alpha",
@@ -405,7 +439,8 @@ def cmd_stub_check(args):
     def cap_of(r):
         return r.get("max_tokens") if r.get("max_tokens") is not None else r.get("max_completion_tokens")
 
-    # 교정 턴 (user 메시지가 정해진 문구로 시작) 은 상한 없이 와야 한다 — upstream agent 의 동작을 아는 대로 고정해 둔다
+    # 교정 턴 (user 메시지가 정해진 문구로 시작): upstream agent 는 생성 상한을 싣지 않는다 (`proof_refinement_agent` 가 Responses 에 없는
+    # `max_tokens` 키만 옮긴다). `--correction-max-tokens` 가 없으면 상한 없이 와야 하고, 있으면 (모델 서버가 상한을 고정한 구성) 그 값이어야 한다.
     uncapped = [r for r in recs if args.uncapped_prefix and (r.get("user_head") or "").startswith(args.uncapped_prefix)]
     capped = [r for r in recs if not (args.uncapped_prefix and (r.get("user_head") or "").startswith(args.uncapped_prefix))]
     mt = collections.Counter(cap_of(r) for r in capped)
@@ -414,8 +449,9 @@ def cmd_stub_check(args):
     if args.uncapped_prefix:
         if not uncapped:
             problems.append("교정 턴 요청이 하나도 없다")
-        if any(cap_of(r) is not None for r in uncapped):
-            problems.append(f"교정 턴 요청에 상한이 실려 왔다: {dict(collections.Counter(cap_of(r) for r in uncapped))}")
+        got = collections.Counter(cap_of(r) for r in uncapped)
+        if set(got) - {args.correction_max_tokens}:
+            problems.append(f"교정 턴 요청의 상한 {dict(got)} ≠ 기대 {args.correction_max_tokens}")
     for k in ("temperature", "top_p"):
         vals = collections.Counter(r.get(k) for r in recs)
         if set(vals) != {1.0}:
@@ -423,12 +459,30 @@ def cmd_stub_check(args):
     if args.require_matched and any(not r["matched"] for r in recs):
         problems.append(f"대본에 없는 프롬프트 {sum(1 for r in recs if not r['matched'])} 건")
     if args.expect_tools is not None:
-        has = sum(1 for r in recs if r["n_tools"] > 0)
-        if (args.expect_tools == 1) != (has == len(recs)) and (args.expect_tools == 1 or has > 0):
-            problems.append(f"도구 정의가 있는 요청 {has}/{len(recs)} (기대 {'전부' if args.expect_tools else '없음'})")
-        if args.expect_tools == 1 and any(r["strict_tools"] != r["n_tools"] for r in recs):
+        with_tools = [r for r in recs if not (args.uncapped_prefix and (r.get("user_head") or "").startswith(args.uncapped_prefix))]  # 교정 턴은 도구 없는 새 요청이다
+        has = sum(1 for r in with_tools if r["n_tools"] > 0)
+        if has != (len(with_tools) if args.expect_tools else 0):
+            problems.append(f"도구 정의가 있는 요청 {has}/{len(with_tools)} (기대 {'전부' if args.expect_tools else '없음'})")
+        if args.expect_tools == 1 and any(r["strict_tools"] != r["n_tools"] for r in with_tools):
             problems.append("도구 정의의 strict 가 일부 빠졌다 (alpha 모델 서버 플러그인이 아닌 경로)")
-    print(json.dumps({"requests": len(recs), "max_tokens": {str(k): v for k, v in mt.items()}, "uncapped_correction_turns": len(uncapped), "steps": dict(collections.Counter(str(r.get("step")) for r in recs)),
+    sig_checked = 0
+    if args.tools_from:  # 입력 행의 도구 정의 (이름 · strict 값 · 스키마) 가 엔진까지 그대로 갔는가 — 행에 도구가 있는 풀만
+        want = {}
+        for row in _iter_jsonl(args.tools_from):
+            tools = row["responses_create_params"].get("tools") or []
+            if tools:
+                want[prompt_key(row["responses_create_params"]["input"])[:12]] = tools_signature(tools)
+        for r in recs:
+            if r.get("key") in want:
+                sig_checked += 1
+                if r.get("tools_sig") != want[r["key"]]:
+                    problems.append(f"도구 정의가 입력 행과 다르다 (프롬프트 키 {r['key']})")
+                    break
+        if want and not sig_checked:
+            problems.append("도구 정의를 대조할 요청이 하나도 없다")
+    print(json.dumps({"requests": len(recs), "max_tokens": {str(k): v for k, v in mt.items()}, "correction_turns": len(uncapped),
+                      "correction_max_tokens": {str(k): v for k, v in collections.Counter(cap_of(r) for r in uncapped).items()}, "tools_sig_checked": sig_checked,
+                      "steps": dict(collections.Counter(str(r.get("step")) for r in recs)),
                       "other_keys": dict(collections.Counter(",".join(r["other_keys"]) for r in recs)), "problems": problems}, ensure_ascii=False))
     sys.exit(1 if problems else 0)
 
@@ -640,9 +694,10 @@ def controls_for(pool, row, aux=None):
         out["neg_drop"] = (0.0, [{"content": json.dumps(sched[:-1] + [dict(sched[-1], event_id=10 ** 6)], ensure_ascii=False)}]) if len(sched) else (0.0, [{"content": "[]"}])
         # 채점기 규칙: 최종 글에 `<think>` 가 있으면 0 (`calendar/utils.py:157`). 운영 설정 (`uses_reasoning_parser: true`) 의 모델 서버는 닫힌
         # `<think>…</think>` 를 본문에서 빼 reasoning 항목으로 옮긴다 (`responses_converter.py:146` 비탐욕 정규식) → 닫힌 블록은 채점기에 닿지 않고,
-        # 닫히지 않은 태그만 닿는다. 2026-12-10 `cpu_stub4`: 닫힌 블록을 기대 0 으로 둔 갈래가 보상 1 (16/16) — 기대가 틀렸다. 둘로 나눈다.
+        # 닫히지 않은 태그만 닿는다. 2026-12-10 `cpu_stub4`: 닫힌 블록을 기대 0 으로 둔 갈래가 보상 1 (16/16) — 기대가 틀렸다. 둘로 나눈다:
+        # 닫힌 블록은 관찰 (사고가 reasoning 항목으로 옮겨지고 본문에 남지 않는지만 확인), 닫히지 않은 태그는 음성 대조.
         answer = json.dumps(sched, ensure_ascii=False)
-        out["pos_think"] = (1.0, [{"content": "<think>plan-ctl</think>" + answer}], {"deliver": [answer], "reasoning": "plan-ctl"})
+        out["obs_think_closed"] = (None, [{"content": "<think>plan-ctl</think>" + answer}], {"deliver": [answer], "reasoning": "plan-ctl"})
         out["neg_think"] = (0.0, [{"content": "<think>plan\n" + answer}])
     elif pool == "so_v4":
         import jsonschema
@@ -769,20 +824,159 @@ def output_items(row):
     return ((row.get("response") or {}).get("output")) or []
 
 
+TRUNC_REASONS = ("max_output_tokens", "length")
+# Lean 컴파일 결과 중 모델의 답으로 설명되는 것. 그 밖 (timeout · error · …) 은 sandbox 사정일 수 있다 — 따로 세고 재확인한다.
+SANDBOX_POOLS = ("lean", "pymath", "pymath_v2")  # 코드 sandbox 를 쓰는 풀
+LEAN_MODEL_STATUS = ("completed", "failed", "has_sorry", "empty_generation")
+
+
+def model_calls(row):
+    """모델 응답 묶음. Lean (`proof_refinement_agent`) 은 시도마다 응답이 따로 있고 최상위 `response` 는 마지막 시도 것이다.
+    그 밖의 agent 는 `response` 하나에 턴이 합쳐져 있다 (usage 는 누적, 잘리면 그 턴에서 고리가 끝난다 — `simple_agent/app.py:160-165`)."""
+    atts = row.get("all_attempts")
+    if atts:
+        return [a.get("response") or {} for a in atts]
+    return [row.get("response") or {}]
+
+
 def gen_stats(row):
-    """모델 호출 수 (assistant 가 만든 턴) · 출력 토큰 · 잘림 사유."""
+    """모델 호출 수 · 출력 토큰 (호출 합) · 잘림 (어느 호출이든 생성 상한에서 끊겼는가)."""
     items = output_items(row)
-    resp = row.get("response") or {}
-    usage = resp.get("usage") or {}
+    calls = model_calls(row)
+    toks = [(c.get("usage") or {}).get("output_tokens") for c in calls]
+    reasons = [(c.get("incomplete_details") or {}).get("reason") for c in calls]
     n_msg = sum(1 for o in items if o.get("type") == "message")
     n_call = sum(1 for o in items if o.get("type") == "function_call")
     n_tool_out = sum(1 for o in items if o.get("type") == "function_call_output")
-    inc = (resp.get("incomplete_details") or {}).get("reason")
+    known = [t for t in toks if t is not None]
     return {
         "n_items": len(items), "n_message": n_msg, "n_function_call": n_call, "n_tool_output": n_tool_out,
-        "output_tokens": usage.get("output_tokens"), "input_tokens": usage.get("input_tokens"), "incomplete": inc,
+        "output_tokens": sum(known) if known else None, "max_call_output_tokens": max(known) if known else None, "call_output_tokens": toks,
+        "input_tokens": ((row.get("response") or {}).get("usage") or {}).get("input_tokens"),
+        "incomplete": next((r for r in reasons if r), None), "call_incomplete": reasons,
+        "truncated": any(r in TRUNC_REASONS for r in reasons),
         "has_final_text": any(o.get("type") == "message" and any((c.get("text") or "").strip() for c in (o.get("content") or []) if isinstance(c, dict)) for o in items),
     }
+
+
+def wilson(k, n, z=1.96):
+    """이항 비율의 Wilson 95% 구간 — 0 이나 1 에서도 폭이 0 이 되지 않는다."""
+    if not n:
+        return None
+    ph = k / n
+    den = 1 + z * z / n
+    mid = (ph + z * z / (2 * n)) / den
+    half = z * math.sqrt(ph * (1 - ph) / n + z * z / (4 * n * n)) / den
+    return [max(0.0, mid - half), min(1.0, mid + half)]
+
+
+def _npmle_fit(counts, n, grid, iters):
+    """행별 통과율의 혼합 분포를 격자 위 최대우도 (EM) 로 맞춘다. counts[k] = n 번 중 k 번 성공한 행 수. (격자, 가중치) 를 돌려준다."""
+    import numpy as np
+
+    ps = np.linspace(0.0, 1.0, grid)
+    ks = np.arange(n + 1)
+    like = np.array([math.comb(n, int(k)) for k in ks], dtype=float)[:, None] * ps[None, :] ** ks[:, None] * (1 - ps[None, :]) ** (n - ks[:, None])
+    c = np.asarray(counts, dtype=float)
+    w = np.full(grid, 1.0 / grid)
+    for _ in range(iters):
+        den = like @ w
+        w = w * (like.T @ np.divide(c, den, out=np.zeros_like(c), where=den > 0)) / c.sum()
+    return ps, w
+
+
+def mixed_fraction_at(hist, n, m, grid=201, iters=2000, boot=200, seed=20261210):
+    """행마다 n 번 뽑아 얻은 성공 수 분포에서 통과율의 혼합 분포를 격자 위 최대우도 (EM) 로 맞추고, m 번 뽑았을 때 성공 · 실패가 섞이는 행의 비율을 낸다.
+
+    한 행이 섞일 확률 1 − p^m − (1−p)^m 은 m 이 클수록 크다 → n 번에서 잰 값은 m > n 의 하한이다. 이 함수의 값은 **외삽** 이다:
+    n 번 표본은 분포의 n 차 모멘트까지만 정하므로 m > n 의 값은 맞춘 분포의 모양에 기댄다. 맞춤 확인용으로 m = n 의 값도 같이 낸다.
+    `at_m_ci95` 는 행을 다시 뽑는 bootstrap (boot 회) 의 2.5 ~ 97.5 백분위다 — 표본 하나에서 외삽값은 평균적으로는 맞아도 0.1 까지 벗어날 수 있다
+    (2 회차 독립 검토의 모의 실험: 256 행 × 8 회에서 최대 오차 0.03 ~ 0.11). 분포 모양 가정에서 오는 오차는 이 구간에 들어 있지 않다.
+    """
+    import numpy as np
+
+    counts = [hist.get(k, 0) for k in range(n + 1)]
+    total = sum(counts)
+    if not total:
+        return None
+    ps, w = _npmle_fit(counts, n, grid, iters)
+    f = lambda ww, mm: float((ww * (1 - ps ** mm - (1 - ps) ** mm)).sum())  # noqa: E731
+    out = {"at_m": f(w, m), "fit_at_n": f(w, n), "at_m_ci95": None}
+    if boot and float(total).is_integer():
+        rng = np.random.default_rng(seed)
+        probs = np.asarray(counts, dtype=float) / total
+        vals = sorted(f(_npmle_fit(rng.multinomial(int(total), probs), n, grid, iters)[1], m) for _ in range(boot))
+        out["at_m_ci95"] = [vals[int(0.025 * boot)], vals[min(boot - 1, int(0.975 * boot))]]
+    return out
+
+
+def group_bound(ci, n, m):
+    """n 번 뽑아 잰 갈림 비율의 구간 → m (> n) 번 뽑을 때의 범위. 분포 모양을 가정하지 않는다.
+
+    한 행이 섞일 확률 f_k(p) = 1 − p^k − (1−p)^k 는 k 에 대해 늘고 (하한: m 번의 값 ≥ n 번의 값), f_m(p) ≤ c · f_n(p) 인 상수 c = sup_p f_m/f_n 이 있다
+    (p → 0 에서 m/n — 드물게 성공하는 행은 뽑는 수에 비례해 섞인다). 그래서 m 번의 값은 [구간 하한, c × 구간 상한] 안에 있다.
+    """
+    if not ci or m <= n:
+        return ci
+    if n < 2:  # 한 번 뽑아서는 섞일 수 없다 (f_1 = 0) — 범위를 낼 수 없다
+        return None
+    c = max((1 - p ** m - (1 - p) ** m) / (1 - p ** n - (1 - p) ** n) for p in [10 ** (-e / 4) for e in range(2, 33)] + [j / 200 for j in range(1, 101)])
+    return [ci[0], min(1.0, c * ci[1])]
+
+
+def vs_threshold(ci, thr):
+    """구간이 문턱의 어느 쪽인가 — above (구간 전체가 문턱 이상) · below (전체가 문턱 미만) · straddles (걸친다)."""
+    if not ci:
+        return None
+    return "above" if ci[0] >= thr else "below" if ci[1] < thr else "straddles"
+
+
+def penalty_like(row):
+    """학습 레시피의 벌점 (`reward_penalties`, 발동하면 양의 보상이 0) 중 글로 판정할 수 있는 것.
+
+    duplicated_reasoning · empty_final_answer 는 학습 코드 (`nemo_rl/experience/rollouts.py` `apply_reward_penalties` 1 · 2) 와 같은 규칙이다.
+    think_tag_in_text · unwanted_literal 은 **근사** 다 — 학습은 생성 토큰 id 로 세고 (3 · 4), 측정은 토큰 id 를 받지 않는다. 특수 토큰이
+    글로 풀리지 않으면 여기서는 보이지 않는다.
+    """
+    items = output_items(row)
+    out = set()
+    for a, b in zip(items, items[1:]):
+        if a.get("type") != "reasoning":
+            continue
+        summ = a.get("summary") or []
+        if not summ or not isinstance(summ[0], dict) or "text" not in summ[0]:
+            continue
+        rt = (summ[0]["text"] or "").strip()
+        c = b.get("content", "")
+        if isinstance(c, list) and c and isinstance(c[0], dict) and "text" in c[0]:
+            ct = (c[0]["text"] or "").strip()
+        elif isinstance(c, str):
+            ct = c.strip()
+        else:
+            continue
+        if rt and ct and rt == ct:
+            out.add("duplicated_reasoning")
+            break
+    if not (items and items[-1].get("type") == "function_call"):
+        final = None
+        for it in reversed(items):
+            if "content" not in it:
+                continue
+            c = it["content"]
+            if isinstance(c, list) and c and isinstance(c[0], dict) and "text" in c[0]:
+                final = (c[0]["text"] or "").strip()
+                break
+            if isinstance(c, str):
+                final = c.strip()
+                break
+        if not final:
+            out.add("empty_final_answer")
+    text = "".join(_text(o.get("content")) for o in items if o.get("type") == "message") + "".join(_text(o.get("summary")) for o in items if o.get("type") == "reasoning")
+    if "<think>" in text or "</think>" in text:
+        out.add("think_tag_in_text")
+    if any(t in text for t in ("<|im_start|>", "<tool_response>", "</tool_response>")):
+        out.add("unwanted_literal")
+    return out
 
 
 def per_task(rows):
@@ -792,44 +986,113 @@ def per_task(rows):
     return by
 
 
-def summarize(rows, repeats):
-    """풀 하나의 요약. 결측 (보상 없음 · 반복 수 부족) 은 0 으로 삼키지 않고 따로 센다."""
+def summarize(rows, repeats, mult=None, redrawn=None, group=16, threshold=0.10):
+    """풀 하나의 요약. 결측 (보상 없음 · 반복 수 부족) 은 0 으로 삼키지 않고 따로 센다.
+
+    mult: 과제 번호 → {원천 블렌드: 그 블렌드에서의 줄 수}. redrawn: 처음에 실패로 기록돼 다시 뽑은 (과제, 반복) 쌍. group: 학습의 그룹 크기.
+    threshold: 성공 · 실패가 섞이는 행의 비율에 대한 채택 문턱 (P0-5, 2026-10-08: 10%) — 구간이 문턱의 어느 쪽인지만 적는다. 넣고 빼는 결정은 보고 뒤에 한다.
+    """
     by = per_task(rows)
     hist = collections.Counter()
     short = 0
     no_reward = 0
     rewards = []
-    for _, rs in by.items():
+    stats = {id(r): gen_stats(r) for r in rows}
+    outcome = collections.Counter()
+    allfail = collections.Counter()
+    allpass_tr = 0
+    by_src = collections.defaultdict(lambda: {"rows": 0, "w_sum": 0.0, "w_reward": 0.0, "w_full": 0.0, "w_mixed": 0.0})
+    for t, rs in by.items():
         vals = [r.get("reward") for r in rs]
         no_reward += sum(1 for v in vals if v is None)
+        for r in rs:
+            if r.get("reward") is None:
+                continue
+            ok, tr = float(r["reward"]) >= 1.0, stats[id(r)]["truncated"]
+            outcome[("pass" if ok else "fail") + ("_truncated" if tr else "_complete")] += 1
         vals = [float(v) for v in vals if v is not None]
         rewards += vals
+        srcs = (mult or {}).get(t) or {}
+        for src, m in srcs.items():
+            by_src[src]["rows"] += 1
+            if vals:
+                by_src[src]["w_sum"] += m
+                by_src[src]["w_reward"] += m * sum(vals) / len(vals)
         if len(vals) != repeats:
             short += 1
             continue
-        hist[sum(1 for v in vals if v >= 1.0)] += 1
+        k = sum(1 for v in vals if v >= 1.0)
+        hist[k] += 1
+        for src, m in srcs.items():
+            by_src[src]["w_full"] += m
+            by_src[src]["w_mixed"] += m * (0 < k < repeats)
+        if k == 0:  # 전부 실패한 행 — 생성 상한 때문에 실패한 행인지 가른다
+            ntr = sum(1 for r in rs if stats[id(r)]["truncated"])
+            allfail["all_truncated" if ntr == repeats else "half_or_more_truncated" if 2 * ntr >= repeats else "some_truncated" if ntr else "none_truncated"] += 1
+        if k == repeats and any(stats[id(r)]["truncated"] for r in rs):  # 잘렸는데 통과한 시도가 있는 전부 통과 행 — 상한을 풀면 이어지는 생성이 달라져 실패할 수 있다
+            allpass_tr += 1
     full = sum(hist.values())
+    n_mixed = full - hist.get(0, 0) - hist.get(repeats, 0)
     nonbinary = sum(1 for v in rewards if v not in (0.0, 1.0))
-    g = [gen_stats(r) for r in rows]
+    g = list(stats.values())
     toks = sorted(x["output_tokens"] for x in g if x["output_tokens"] is not None)
 
-    def pct(q):
-        return toks[min(len(toks) - 1, int(q * len(toks)))] if toks else None
+    def pct(q, xs=None):
+        xs = toks if xs is None else xs
+        return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else None
 
+    pen = collections.Counter()
+    pen_pass = collections.Counter()
+    exact_hit = 0
+    for r in rows:
+        kinds = penalty_like(r)
+        for kind in kinds:
+            pen[kind] += 1
+            if r.get("reward") is not None and float(r["reward"]) > 0:
+                pen_pass[kind] += 1
+        if r.get("reward") is not None and float(r["reward"]) > 0 and kinds & {"duplicated_reasoning", "empty_final_answer"}:
+            exact_hit += 1
+    redrawn = redrawn or set()
+    red_rows = [r for r in rows if (r.get("_ng_task_index"), r.get("_ng_rollout_index")) in redrawn]
+    ext = mixed_fraction_at(hist, repeats, group) if full and group > repeats >= 4 else None  # 반복 4 회 미만은 분포를 정하지 못한다 — 외삽하지 않는다
     return {
         "tasks": len(by), "rollouts": len(rows), "tasks_with_all_repeats": full, "tasks_short": short, "rollouts_without_reward": no_reward,
+        "repeats": repeats,
         "mean_reward": (sum(rewards) / len(rewards)) if rewards else None, "nonbinary_rewards": nonbinary,
         "hist": {str(k): hist.get(k, 0) for k in range(repeats + 1)},
         "frac_all_fail": hist.get(0, 0) / full if full else None, "frac_all_pass": hist.get(repeats, 0) / full if full else None,
-        "frac_mixed": (full - hist.get(0, 0) - hist.get(repeats, 0)) / full if full else None,
-        "mixed_se": math.sqrt(max(1e-12, ((full - hist.get(0, 0) - hist.get(repeats, 0)) / full) * (1 - (full - hist.get(0, 0) - hist.get(repeats, 0)) / full) / full)) if full else None,
+        "frac_mixed": n_mixed / full if full else None,
+        "mixed_se": math.sqrt(max(1e-12, (n_mixed / full) * (1 - n_mixed / full) / full)) if full else None,
+        # 반복 수가 학습의 그룹 크기보다 작으면 frac_mixed 는 하한이다 (한 행이 섞일 확률은 뽑는 수가 클수록 크다)
+        "frac_mixed_ci95": wilson(n_mixed, full),
+        "frac_mixed_extrapolated": ({"group": group, "value": ext["at_m"], "ci95_bootstrap": ext["at_m_ci95"], "fit_at_measured_repeats": ext["fit_at_n"],
+                                     "note": "격자 최대우도 외삽 — 분포 모양에 기댄다. 구간은 행 재표집 bootstrap (모양 가정의 오차는 들어 있지 않다)"} if ext else None),
+        # 문턱에 대한 위치 — 셋을 따로 적는다: 측정값 (하한) 의 구간 · 그룹 크기에서의 범위 (분포 가정 없음) · 그룹 크기 외삽 (모형에 기댄다).
+        # 보고의 분류는 `signal_verdict` 가 한다 (측정 전에 고정한 규칙 — 인프라 표지 · 잘림 · 채점기 표기를 같이 본다).
+        # 외삽의 bootstrap 구간은 전부 실패한 표본에서 폭이 0 이 된다 — 신호 부족 판정에는 쓰지 않는다.
+        "mixed_vs_threshold": {"threshold": threshold, "measured_ci95": vs_threshold(wilson(n_mixed, full), threshold),
+                               "group_bound": group_bound(wilson(n_mixed, full), repeats, group),
+                               "group_bound_vs": vs_threshold(group_bound(wilson(n_mixed, full), repeats, group), threshold),
+                               "group_extrapolated_ci95": vs_threshold(ext["at_m_ci95"], threshold) if ext else None},
+        # 원천 블렌드 하나하나의 줄 수로 가중한 값 (그 블렌드를 그대로 썼을 때의 추정). 블렌드끼리 더하지 않는다
+        "blend_weighted": ({src: {"rows": a["rows"], "weight_sum": a["w_sum"], "mean_reward": a["w_reward"] / a["w_sum"] if a["w_sum"] else None,
+                                  "frac_mixed": a["w_mixed"] / a["w_full"] if a["w_full"] else None} for src, a in sorted(by_src.items())} or None),
+        "rollout_outcome": dict(outcome),
+        "all_fail_rows_by_truncation": dict(allfail),
+        "all_pass_rows_with_truncation": allpass_tr,
         "output_tokens_p50": pct(0.5), "output_tokens_p90": pct(0.9), "output_tokens_p99": pct(0.99), "output_tokens_max": toks[-1] if toks else None,
         "output_tokens_missing": sum(1 for x in g if x["output_tokens"] is None),
         "incomplete": dict(collections.Counter(str(x["incomplete"]) for x in g)),
+        "truncated_rollouts": sum(1 for x in g if x["truncated"]),
         "no_final_text": sum(1 for x in g if not x["has_final_text"]),
         "function_calls_per_rollout_mean": (sum(x["n_function_call"] for x in g) / len(g)) if g else None,
         "function_calls_per_rollout_max": max((x["n_function_call"] for x in g), default=None),
         "failure_reason": dict(collections.Counter(str(r.get("failure_reason")) for r in rows)),
+        # 측정 보상은 채점기 보상 그대로다. 학습은 벌점 4 종을 더 건다 — 글로 판정되는 둘은 같은 규칙, 나머지 둘은 근사
+        "penalty_like": {"rollouts": dict(pen), "among_positive_reward": dict(pen_pass),
+                         "mean_reward_after_text_rules": ((sum(rewards) - exact_hit) / len(rewards)) if rewards and not nonbinary else None},
+        "redrawn_after_failure": {"rollouts": len(redrawn), "found": len(red_rows),
+                                  "mean_reward_if_counted_zero": ((sum(rewards) - sum(float(r["reward"]) for r in red_rows if r.get("reward") is not None)) / len(rewards)) if rewards else None},
         "env_detail": env_detail(rows),
     }
 
@@ -842,15 +1105,145 @@ def env_detail(rows):
         if vals:
             out[key] = dict(vals)
     for key in ("tool_timeout_count", "tool_request_timeout_count"):
-        vals = [r[key] for r in rows if r.get(key) is not None]
-        if vals:
-            out[key] = {"rollouts_with_any": sum(1 for v in vals if v), "total": sum(vals)}
+        have = [r for r in rows if r.get(key) is not None]
+        if have:  # failed_rollouts_with_any: 시간 초과가 없었다면 통과했을 수 있는 롤아웃의 상한
+            hit = [r for r in have if r[key]]
+            out[key] = {"rollouts_with_any": len(hit), "total": sum(r[key] for r in have),
+                        "failed_rollouts_with_any": sum(1 for r in hit if r.get("reward") is not None and float(r["reward"]) < 1.0)}
     attempts = [a for r in rows for a in r.get("all_attempts") or []]
-    if attempts:  # Lean: 시도마다의 컴파일 결과 (timeout 은 sandbox 부하 탓일 수 있다)
+    if attempts:  # Lean: 시도마다의 컴파일 결과 (timeout 은 sandbox 부하 탓일 수 있다) 와 턴별 생성 길이
         out["attempt_proof_status"] = dict(collections.Counter(str(a.get("proof_status")) for a in attempts))
-    lib = [r["library_reward"] for r in rows if r.get("library_reward") is not None]
-    if lib:
-        out["extracted_answer_missing"] = sum(1 for r in rows if "extracted_answer" in r and r.get("extracted_answer") is None)
+        turns = collections.defaultdict(list)
+        for a in attempts:
+            resp = a.get("response") or {}
+            turns[a.get("turn_index")].append(((resp.get("usage") or {}).get("output_tokens"), (resp.get("incomplete_details") or {}).get("reason")))
+        out["attempt_turns"] = {}
+        for t, xs in sorted(turns.items(), key=lambda kv: str(kv[0])):
+            tk = sorted(x for x, _ in xs if x is not None)
+            out["attempt_turns"][str(t)] = {"n": len(xs), "tok_p50": tk[len(tk) // 2] if tk else None, "tok_p90": tk[min(len(tk) - 1, int(0.9 * len(tk)))] if tk else None,
+                                           "tok_max": tk[-1] if tk else None, "truncated": sum(1 for _, r in xs if r in TRUNC_REASONS)}
+    deleg = [r["delegated_response"] for r in rows if isinstance(r.get("delegated_response"), dict)]
+    if deleg:  # ns_tools: 채점은 위임 채점기 (math_with_judge) 가 한다 — 답 추출 실패와 오답을 가른다
+        out["library_reward"] = dict(collections.Counter(str(d.get("library_reward")) for d in deleg))
+        out["extracted_answer_missing"] = sum(1 for d in deleg if d.get("extracted_answer") in (None, ""))
+        out["judge_used"] = sum(1 for d in deleg if d.get("judge_evaluations"))
+    return out
+
+
+def arc_ws_rescore(rows, inp, repeats=None, group=16, threshold=0.10):
+    """ARC transductive 의 공백 무시 재채점 — 판정이 아니라 같이 내는 참고값이다.
+
+    시스템 지시문은 "값은 공백으로 구분" 인데 프롬프트의 예시 격자는 숫자를 붙여 쓴다. 채점기는 붙여 쓴 답을 읽지 못해 내용이 맞아도 보상 0 이다.
+    보상 0 인 롤아웃의 마지막 메시지에서 마지막 `\\boxed{…}` 를 꺼내 줄마다 공백 · 쉼표를 지우고 한 자리 숫자의 격자로 읽어 정답과 비교한다.
+    """
+    extra, n, base = 0, 0, 0.0
+    per = collections.defaultdict(lambda: [0, 0])  # 과제 → [보상 있는 반복 수, 재채점 뒤 통과 수]
+    for r in rows:
+        if r.get("reward") is None:
+            continue
+        n += 1
+        base += float(r["reward"])
+        per[r["_ng_task_index"]][0] += 1
+        if float(r["reward"]) >= 1.0:
+            per[r["_ng_task_index"]][1] += 1
+            continue
+        msgs = [o for o in output_items(r) if o.get("type") == "message"]
+        text = _text(msgs[-1].get("content")) if msgs else ""
+        at = text.rfind("\\boxed{")
+        if at < 0:
+            continue
+        lines = [re.sub(r"[\s,]", "", ln) for ln in text[at + len("\\boxed{"):].split("}")[0].strip().splitlines() if ln.strip()]
+        if lines and all(ln.isdigit() for ln in lines) and [[int(c) for c in ln] for ln in lines] == inp[r["_ng_task_index"]].get("expected_output"):
+            extra += 1
+            per[r["_ng_task_index"]][1] += 1
+    out = {"extra_pass_if_whitespace_ignored": extra, "mean_reward_if_counted": (base + extra) / n if n else None}
+    if repeats:  # 재채점한 값으로도 문턱 아래인가 — 채점기 표기 때문에 0 이 된 행을 "신호 없음" 으로 읽지 않게 (`signal_verdict`)
+        ks = [k for cnt, k in per.values() if cnt == repeats]
+        ci = wilson(sum(1 for k in ks if 0 < k < repeats), len(ks))
+        gb = group_bound(ci, repeats, group)
+        out["mixed_if_counted"] = {"frac_mixed": sum(1 for k in ks if 0 < k < repeats) / len(ks) if ks else None,
+                                   "measured_ci95": vs_threshold(ci, threshold), "group_bound": gb, "group_bound_vs": vs_threshold(gb, threshold)}
+    return out
+
+
+def signal_verdict(s, group=16):
+    """문턱에 대한 보고 분류 — 측정 전에 고정한 규칙이다. 넣고 빼는 결정은 보고 뒤에 사용자가 한다.
+
+    infra_flagged       인프라 표지가 있다 — 분류하지 않는다 (섞인 보상도 전부 실패도 인프라 탓일 수 있다).
+                        Lean 은 부하 없는 재컴파일에서 결과가 달라진 시도가 하나라도 있으면 여기에 든다 — 보정값 (`lean_recheck`) 을 따로 본다.
+    signal              측정 구간 (그룹 크기에서의 하한) 이 문턱 위다.
+    그룹 범위 (분포 가정 없음) 가 문턱 아래일 때 — 원인을 가른다:
+      below_conditional   `below_drivers` 가 있다. "이 조건에서" 신호가 없다는 뜻이지 풀에 신호가 없다는 뜻이 아니다.
+                          truncation: 전부 실패한 행 · 전부 통과한 행 가운데 생성 상한에서 잘린 시도가 하나라도 있는 행이 모두 섞인 행이 된다고 쳤을 때
+                                      (상한을 풀어 달라질 수 있는 최대치) 그룹 범위가 문턱 아래가 아니다.
+                          grader_notation: 공백 무시 재채점으로는 문턱 아래가 아니다 (arc_trans).
+      below_mostly_fail   driver 가 없고 전부 실패한 행이 전부 통과한 행보다 많거나 같다 — 신호 부족 후보 (어려운 쪽).
+      below_mostly_pass   driver 가 없고 전부 통과한 행이 더 많다 — 신호 부족 후보 (포화한 쪽). 이름은 방향만 말한다 — 둘로 갈린 풀은 두 비율 (`all_fail_share` · `all_pass_share`) 로 읽는다.
+    borderline          그 밖 — 외삽값과 구간을 같이 보고한다.
+    전부 실패한 표본도 행이 74 개 미만이면 그룹 범위가 문턱 0.10 아래로 내려가지 않는다 (Wilson 상한 3.84/(n+3.84) < 0.05) — 그 표본 크기에서는 below_* 분류가 나올 수 없다.
+    """
+    vt = s["mixed_vs_threshold"]
+    af = s.get("all_fail_rows_by_truncation") or {}
+    full, repeats, hist = s.get("tasks_with_all_repeats") or 0, s["repeats"], s.get("hist") or {}
+    n_fail, n_pass = hist.get("0", 0), hist.get(str(repeats), 0)
+    n_tr = sum(v for k, v in af.items() if k != "none_truncated")  # 전부 실패한 행 중 잘린 시도가 하나라도 있는 행 (일부만 잘린 행 포함 — 5 회차 독립 검토)
+    n_tr_pass = s.get("all_pass_rows_with_truncation") or 0  # 잘렸는데 통과한 시도가 있는 전부 통과 행 (6 회차 독립 검토)
+    cf = group_bound(wilson(full - n_fail - n_pass + n_tr + n_tr_pass, full), repeats, group) if full else None
+    out = {"class": "borderline", "below_drivers": [],
+           "all_fail_share": n_fail / full if full else None, "all_pass_share": n_pass / full if full else None,
+           "all_fail_rows_with_truncation": n_tr, "all_pass_rows_with_truncation": n_tr_pass, "group_bound_if_those_rows_mixed": cf}
+    if s.get("infra_problems"):
+        out["class"] = "infra_flagged"
+    elif vt["measured_ci95"] == "above":
+        out["class"] = "signal"
+    elif vt["group_bound_vs"] == "below":
+        if vs_threshold(cf, vt["threshold"]) != "below":
+            out["below_drivers"].append("truncation")
+        ws = (s.get("arc_ws_insensitive") or {}).get("mixed_if_counted")
+        if ws and ws["group_bound_vs"] != "below":
+            out["below_drivers"].append("grader_notation")
+        out["class"] = "below_conditional" if out["below_drivers"] else "below_mostly_pass" if n_pass > n_fail else "below_mostly_fail"
+    return out
+
+
+def infra_problems(s):
+    """보상 0 이 모델이 아니라 인프라 (sandbox · 서빙 · 채점 실패) 에서 왔을 수 있는 표지. 하나라도 있으면 그 풀의 수치는 그대로 쓰지 않는다."""
+    out = []
+    env = s.get("env_detail") or {}
+    bad = {k: v for k, v in (env.get("attempt_proof_status") or {}).items() if k not in LEAN_MODEL_STATUS}
+    if bad:  # timeout · error …: 부하 없이 다시 컴파일한 결과가 있으면 달라진 것만 인프라 탓이다 (다시 해도 timeout 이면 증명이 실제로 30 초를 넘는다)
+        rc = s.get("lean_recheck")
+        if not rc:
+            out.append(f"Lean 컴파일이 모델 답으로 설명되지 않는 결과로 끝남 {bad} — 재확인 없음")
+        else:
+            changed = sum(n for orig, d in (rc.get("by_status") or {}).items() for new, n in d.items() if new != orig)
+            if rc.get("attempts_rechecked") != sum(bad.values()):
+                out.append(f"Lean 재확인 수 {rc.get('attempts_rechecked')} ≠ 대상 {sum(bad.values())}")
+            if changed:
+                out.append(f"Lean 시도 {changed} 건이 부하 없는 재컴파일에서 다른 결과 {rc.get('by_status')} — 보정값을 같이 본다")
+            # 다시 해도 timeout 인 것은 증명이 실제로 한도를 넘는 것이다. 그 밖의 결과 (error …) 는 다시 해도 sandbox 쪽 실패다 — 모델의 성질이 아니다
+            still = collections.Counter()
+            for d in (rc.get("by_status") or {}).values():
+                for new, n in d.items():
+                    if new not in LEAN_MODEL_STATUS and new != "timeout":
+                        still[new] += n
+            if still:
+                out.append(f"Lean 시도가 부하 없는 재컴파일에서도 sandbox 오류로 끝남 {dict(still)} — 행에 따라 생기는 sandbox 실패")
+    if "sandbox_canary_post" in s and str(s["sandbox_canary_post"]) != "0":
+        out.append(f"sandbox 사후 대조 실패 또는 미실행 (rc {s['sandbox_canary_post']}) — 측정 중 sandbox 상태를 보증하지 못한다")
+    if (env.get("tool_request_timeout_count") or {}).get("total"):
+        out.append(f"도구 요청 시간 초과 {env['tool_request_timeout_count']}")
+    if env.get("judge_used"):
+        out.append(f"judge 가 불린 롤아웃 {env['judge_used']} (결정 104: judge 없이 채점)")
+    if s.get("rollouts_without_reward"):
+        out.append(f"보상 없는 롤아웃 {s['rollouts_without_reward']}")
+    if s.get("tasks_short"):
+        out.append(f"반복 수가 모자란 과제 {s['tasks_short']}")
+    fr = {k: v for k, v in (s.get("failure_reason") or {}).items() if k not in ("None", "", "none")}
+    if fr:
+        out.append(f"failure_reason {fr}")
+    if s.get("output_tokens_missing"):
+        out.append(f"출력 토큰 수가 없는 롤아웃 {s['output_tokens_missing']}")
     return out
 
 
@@ -892,29 +1285,106 @@ def cmd_check(args):
     sys.exit(1 if problems else 0)
 
 
+def _input_path(run_dir, pool, src=None):
+    return os.path.join(run_dir, "input_nocap", "ipi.jsonl") if pool == "ipi_nocap" else os.path.join(run_dir, "input", f"{src or pool}.jsonl")
+
+
 def cmd_analyze(args):
+    """풀별 요약 → summary.json. 인프라 실패 표지가 있으면 `--strict-infra` 에서 4 로 끝난다 (요약은 그대로 쓴다)."""
     out = {}
+    infra = {}
+    rp_path = os.path.join(args.dir, "run_params.json")
+    run_params = json.load(open(rp_path)) if os.path.exists(rp_path) else None
     for pool in args.pools:
         path = os.path.join(args.dir, f"rollouts_{pool}.jsonl")
         if not os.path.exists(path):
             out[pool] = {"missing": True}
             continue
-        out[pool] = summarize(read_rollouts(path), args.repeats)
+        rows = read_rollouts(path)
+        mult = inp = None
+        ipath = _input_path(args.dir, pool)
+        if os.path.exists(ipath):  # 과제 번호 = 입력 행의 줄 번호 (프롬프트로 확인한다) → 원천 블렌드에서의 줄 수
+            inp = list(_iter_jsonl(ipath))
+            keys = [prompt_key(r["responses_create_params"]["input"]) for r in inp]
+            for r in rows:
+                t = r["_ng_task_index"]
+                if not (0 <= t < len(inp)) or ("responses_create_params" in r and prompt_key(r["responses_create_params"]["input"]) != keys[t]):
+                    sys.exit(f"ERROR: {pool} 의 과제 번호 {t} 가 입력 행과 맞지 않는다 ({ipath})")
+            mult = {t: r.get("_mult_src") for t, r in enumerate(inp)}
+            if any("_mult" in r for r in inp):
+                sys.exit(f"ERROR: {pool} 의 입력 행이 옛 형식 (`_mult`) 이다 — `extract-pools` 를 다시 돌린다")
+        first = os.path.join(args.dir, f"rollouts_{pool}_failures_first.jsonl")
+        redrawn = {(e.get("_ng_task_index"), e.get("_ng_rollout_index")) for e in _iter_jsonl(first)} if os.path.exists(first) else set()
+        s = summarize(rows, args.repeats, mult=mult, redrawn=redrawn, group=args.group, threshold=args.threshold)
+        if pool in SANDBOX_POOLS and args.canary_post is not None:
+            s["sandbox_canary_post"] = args.canary_post
+        if pool == "lean" and run_params:  # 교정 턴의 생성 상한은 측정 조건이다 — upstream 은 상한 없이 보낸다 (학습 레시피와 같아야 값이 옮겨진다)
+            # 값은 문자열로 견준다 — `True == 1` 같은 느슨한 비교로 상한 없이 잰 것을 상한 있음으로 적지 않게 (3 회차 독립 검토)
+            lcc = str(run_params.get("lean_corr_cap"))
+            if lcc not in ("0", "1"):
+                sys.exit(f"ERROR: run_params.json 의 lean_corr_cap 이 0 · 1 이 아니다 ({lcc!r})")
+            s["lean_correction_turn_cap"] = run_params["cap"] if lcc == "1" else "없음 (upstream 그대로 — 문맥 한도까지)"
+        if pool == "arc_trans" and inp is not None:
+            s["arc_ws_insensitive"] = arc_ws_rescore(rows, inp, repeats=args.repeats, group=args.group, threshold=args.threshold)
+        rc_path = os.path.join(args.dir, f"lean_recheck_{pool}.json")
+        if os.path.exists(rc_path):  # 시간 초과로 끝난 Lean 시도를 동시 1 로 다시 컴파일한 결과 (`lean_timeout_recheck.py`)
+            rc = json.load(open(rc_path))
+            flips = {(f["task"], f["rollout"]) for f in rc.get("flips", [])}
+            vals = [1.0 if (r["_ng_task_index"], r["_ng_rollout_index"]) in flips else float(r["reward"]) for r in rows if r.get("reward") is not None]
+            s["lean_recheck"] = {**{k: rc.get(k) for k in ("attempts_rechecked", "by_status", "rollouts_affected", "rollouts_flipped_to_pass")},
+                                 "mean_reward_rechecked": sum(vals) / len(vals) if vals else None}
+        out[pool] = s
+        probs = infra_problems(s)
+        s["infra_problems"] = probs
+        s["signal_verdict"] = signal_verdict(s, group=args.group)
+        if probs:
+            infra[pool] = probs
     if args.json:
         with open(args.json, "w") as f:
             json.dump(out, f, indent=1, ensure_ascii=False)
-    hdr = ["pool", "tasks", "rollouts", "mean", "0/N", "mixed", "N/N", "mixed±se", "tok p50", "p99", "max", "incomplete", "short", "no_reward"]
+    f3 = lambda v: "—" if v is None else f"{v:.3f}"  # noqa: E731
+    hdr = ["pool", "tasks", "rollouts", "mean", "0/N", "mixed", "N/N", "mixed 95%", "tok p50", "p99", "max", "incomplete", "short", "no_reward"]
     print(" | ".join(hdr))
     for pool, s in out.items():
         if s.get("missing"):
             print(f"{pool} | (미측정)")
             continue
-        f3 = lambda v: "—" if v is None else f"{v:.3f}"  # noqa: E731
+        ci = s["frac_mixed_ci95"]
         print(" | ".join(str(x) for x in [
             pool, s["tasks"], s["rollouts"], f3(s["mean_reward"]), f3(s["frac_all_fail"]), f3(s["frac_mixed"]), f3(s["frac_all_pass"]),
-            f3(s["mixed_se"]), s["output_tokens_p50"], s["output_tokens_p99"], s["output_tokens_max"],
+            f"{f3(ci[0])}~{f3(ci[1])}" if ci else "—", s["output_tokens_p50"], s["output_tokens_p99"], s["output_tokens_max"],
             {k: v for k, v in s["incomplete"].items() if k != "None"}, s["tasks_short"], s["rollouts_without_reward"],
         ]))
+    print(f"(보상은 채점기 보상 그대로다 — 학습의 벌점은 들어 있지 않다. mixed 는 행당 {args.repeats} 회 기준이고 그룹 크기 {args.group} 에서는 이 값 이상이다."
+          f" 문턱 {args.threshold:.2f} 대비 위치는 구간으로 적는다: above · below · straddles."
+          f" 분류 규칙 (측정 전에 고정): 인프라 표지가 있으면 분류하지 않음 (infra_flagged) · 측정 구간 above = 신호 있음 (signal)"
+          f" · 그룹 범위 below 일 때 — 잘린 시도가 있는 전부 실패 · 전부 통과 행을 모두 섞인 행으로 쳐도 below 이고 (arc_trans 는 공백 무시 재채점으로도 below)"
+          f" 전부 실패가 더 많으면 신호 부족 후보 · 어려운 쪽 (below_mostly_fail) · 전부 통과가 더 많으면 신호 부족 후보 · 포화한 쪽 (below_mostly_pass) · 그렇지 않으면 조건부 (below_conditional: 상한 · 표기 의존)"
+          f" · 그 밖 = 경계 (borderline))")
+    for pool, s in out.items():
+        if s.get("missing"):
+            continue
+        ext, bw, pl, vt, sv = s["frac_mixed_extrapolated"], s["blend_weighted"], s["penalty_like"], s["mixed_vs_threshold"], s["signal_verdict"]
+        eci = (ext or {}).get("ci95_bootstrap")
+        print(f"  {pool}: 분류 {sv['class']}" + (f" {sv['below_drivers']}" if sv["below_drivers"] else "")
+              + (f" (전부 실패 {sv['all_fail_share']:.0%} · 전부 통과 {sv['all_pass_share']:.0%} · 잘린 시도가 있는 행: 전부 실패 {sv['all_fail_rows_with_truncation']} · 전부 통과 {sv['all_pass_rows_with_truncation']} — 섞인 행으로 치면 그룹 범위 {f3(sv['group_bound_if_those_rows_mixed'][0])}~{f3(sv['group_bound_if_those_rows_mixed'][1])})" if sv['group_bound_if_those_rows_mixed'] else "")
+              + f" · 롤아웃 {s['rollout_outcome']} · 전부 실패한 행의 잘림 {s['all_fail_rows_by_truncation']}"
+              + f" · 문턱 {vt['threshold']:.2f} 대비 측정 구간 {vt['measured_ci95']}"
+              + (f" · 그룹 {args.group} 범위 (분포 가정 없음) {f3(vt['group_bound'][0])}~{f3(vt['group_bound'][1])} {vt['group_bound_vs']}" if vt["group_bound"] else "")
+              + (f" · 그룹 {ext['group']} 외삽 mixed {f3(ext['value'])} ({f3(eci[0])}~{f3(eci[1])}, 문턱 대비 {vt['group_extrapolated_ci95']}; 측정 반복 수에서 맞춤값 {f3(ext['fit_at_measured_repeats'])})" if ext and eci else "")
+              + ("".join(f" · 블렌드 가중 [{os.path.dirname(src)}/{os.path.basename(src).split('.')[0]} {a['rows']} 행] mean {f3(a['mean_reward'])} mixed {f3(a['frac_mixed'])}" for src, a in bw.items()) if bw else "")
+              + (f" · 교정 턴 상한 {s['lean_correction_turn_cap']}" if "lean_correction_turn_cap" in s else "")
+              + f" · 벌점 형식 {pl['rollouts']} (보상 > 0 중 {pl['among_positive_reward']}, 글 규칙 둘 적용 뒤 mean {f3(pl['mean_reward_after_text_rules'])})"
+              + (f" · 다시 뽑은 롤아웃 {s['redrawn_after_failure']}" if s["redrawn_after_failure"]["rollouts"] else "")
+              + (f" · Lean 재확인 {s['lean_recheck']}" if s.get("lean_recheck") else "")
+              + (f" · 공백 무시 재채점 {s['arc_ws_insensitive']}" if s.get("arc_ws_insensitive") else ""))
+        if s["env_detail"]:
+            print(f"    환경 내역: {json.dumps(s['env_detail'], ensure_ascii=False)}")
+    for pool, probs in infra.items():
+        for pr in probs:
+            print(f"INFRA [{pool}]: {pr}")
+    print("INFRA:", "없음" if not infra else f"표지 있음 {sorted(infra)}")
+    sys.exit(4 if (infra and args.strict_infra) else 0)
 
 
 def cmd_controls_result(args):
@@ -974,11 +1444,236 @@ def cmd_controls_result(args):
     print("pool | 갈래 | 행 | 기대 | 평균 보상 | 전달 | 판정")
     for t in table:
         print(f"{t['pool']} | {t['variant']} | {t['rows']} | {t['expect']} | {t['mean_reward']} | {t['delivered']} | {t['verdict']}" + (f" — {'; '.join(t['why'])}" if t["why"] else ""))
+    # 풀마다 양성 · 음성 갈래가 하나 이상, 갈래마다 최소 행 수 — 대조가 비어 있는 풀이 조용히 통과하지 않게 한다
+    coverage = []
+    for pool in args.pools or sorted(meta):
+        vs = [t for t in table if t["pool"] == pool]
+        pos = [t for t in vs if t["expect"] == 1.0]
+        neg = [t for t in vs if t["expect"] == 0.0]
+        if not pos:
+            coverage.append(f"{pool}: 양성 갈래가 없다")
+        if not neg:
+            coverage.append(f"{pool}: 음성 갈래가 없다")
+        for t in pos + neg:
+            if t["rows"] < args.min_rows:
+                coverage.append(f"{pool}_{t['variant']}: 행 {t['rows']} < 최소 {args.min_rows}")
+    for c in coverage:
+        print("COVERAGE:", c)
+    bad += [c.split(":")[0] + ":coverage" for c in coverage]
     if args.json:
         with open(args.json, "w") as f:
-            json.dump({"failed": bad, "table": table}, f, indent=1, ensure_ascii=False)
+            json.dump({"failed": bad, "coverage": coverage, "table": table}, f, indent=1, ensure_ascii=False)
     print("CONTROLS:", "PASS" if not bad else f"FAIL {bad}")
     sys.exit(1 if bad else 0)
+
+
+def cmd_ref_check(args):
+    """실제 모델 측정 (STUB=0) 의 전제: 같은 파일로 돈 가짜 모델 실행 (STUB=1) 이 깨끗하게 끝났고 채점 대조가 전부 통과했는가.
+
+    채점 대조는 가짜 모델 실행에서만 돈다 → 그 뒤 채점기 · agent · 모델 서버 · 도구 중 하나라도 바뀌면 대조가 보증하는 것이 지금 코드가 아니다.
+    """
+    def load(d, name):
+        path = os.path.join(d, name)
+        return json.load(open(path)) if os.path.exists(path) else None
+
+    def src(ps):
+        return {("ipi" if p == "ipi_nocap" else p) for p in ps}
+
+    bad = []
+    st_path = os.path.join(args.ref, "status")
+    st = open(st_path).read().strip() if os.path.exists(st_path) else "(없음)"
+    if st != "DONE rc=0":
+        bad.append(f"기준 실행의 종료 상태 {st}")
+    rp, cp, c = load(args.ref, "run_params.json"), load(args.cur, "run_params.json"), load(args.ref, "controls_result.json")
+    if not rp or not cp or not c:
+        bad.append("run_params.json · controls_result.json 이 없다")
+    else:
+        if rp["stub"] != 1:
+            bad.append("기준 실행이 STUB=1 이 아니다")
+        if not src(args.pools) <= src(rp["pools"].split()):
+            bad.append(f"기준 실행에 없는 풀 {sorted(src(args.pools) - src(rp['pools'].split()))}")
+        for k in ("cap", "lean_corr_cap"):
+            if str(rp[k]) != str(cp[k]) or isinstance(rp[k], bool) or isinstance(cp[k], bool):
+                bad.append(f"{k}: 기준 {rp[k]} ≠ 지금 {cp[k]}")
+        if "coverage" not in c:
+            bad.append("기준 실행의 채점 대조에 갈래 구성 검사가 없다 (옛 도구)")
+        if c.get("failed") or c.get("coverage"):
+            bad.append(f"기준 실행의 채점 대조 불일치 {c.get('failed')} {c.get('coverage')}")
+        pos = {t["pool"] for t in c["table"] if t["verdict"] == "PASS" and t["expect"] == 1.0}
+        neg = {t["pool"] for t in c["table"] if t["verdict"] == "PASS" and t["expect"] == 0.0}
+        if not src(args.pools) <= (pos & neg):
+            bad.append(f"양성 · 음성 대조가 다 있지 않은 풀 {sorted(src(args.pools) - (pos & neg))}")
+    ha, hb = (os.path.join(d, "file_hashes.txt") for d in (args.ref, args.cur))
+    if not (os.path.exists(ha) and os.path.exists(hb)):
+        bad.append("file_hashes.txt 가 없다")
+    else:
+        da, db = ({line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in open(x).read().splitlines() if "  " in line} for x in (ha, hb))
+        diff = sorted(k for k in set(da) | set(db) if da.get(k) != db.get(k))
+        if diff or not da:
+            bad.append(f"파일 해시가 기준 실행과 다르다 ({len(diff)} 개): {diff[:8]}")
+    # 서버 venv 가 실제로 쓰는 것 (설치된 패키지 목록 · site-packages 에 복사 설치된 Gym 코드) — checkout 의 해시만으로는 도는 코드가 같다고 못 한다
+    va, vb = (os.path.join(d, "venv_state.txt") for d in (args.ref, args.cur))
+    if not (os.path.exists(va) and os.path.exists(vb)):
+        bad.append("venv_state.txt 가 없다")
+    else:
+        la, lb = (set(open(x).read().splitlines()) for x in (va, vb))
+        if la != lb or not la or any("FREEZE-FAILED" in x or x.startswith("novenv") for x in la):
+            bad.append(f"서버 venv 상태가 기준 실행과 다르다 ({len(la ^ lb)} 줄): {sorted(x.split('  ', 1)[-1] for x in la ^ lb)[:6]}")
+    print("기준 실행 대조:", "일치" if not bad else bad)
+    sys.exit(1 if bad else 0)
+
+
+def cmd_eta(args):
+    """스모크 결과로 본 측정의 규모를 어림한다 — 판정이 아니라 기록이다 (스모크는 행 수가 적어 값이 거칠다).
+
+    두 가지 한도 중 큰 쪽이 걸린다: ① 처리량 한도 = 예상 출력 토큰 ÷ 노드 처리량 (한 노드 8 장 실측 정상 상태 13.1K · 최대 40.3K tok/s,
+    `RLVR_READINESS.md` §5.4) ② 동시성 한도 = 롤아웃 수 ÷ 동시 수 × 롤아웃 하나의 시간 (스모크의 벽시계 시간을 가장 긴 롤아웃의 시간으로 본다).
+    """
+    rows = read_rollouts(args.path)
+    g = [gen_stats(r) for r in rows]
+    toks = [x["output_tokens"] or 0 for x in g]
+    mean, longest = (sum(toks) / len(toks) if toks else 0), max(toks, default=0)
+    total = mean * args.rollouts
+    per_rollout = args.seconds * (mean / longest) if longest else args.seconds
+    print(json.dumps({
+        "smoke_rollouts": len(rows), "smoke_seconds": args.seconds, "mean_output_tokens": round(mean), "max_output_tokens": longest,
+        "truncated": sum(1 for x in g if x["truncated"]), "model_calls_mean": round(sum(len(x["call_output_tokens"]) for x in g) / max(1, len(g)), 2),
+        "planned_rollouts": args.rollouts, "projected_output_tokens": round(total),
+        "minutes_throughput_bound": {"at_13.1k_tok_s": round(total / 13100 / 60, 1), "at_40.3k_tok_s": round(total / 40300 / 60, 1)},
+        "minutes_concurrency_bound": round(args.rollouts / args.concurrency * per_rollout / 60, 1), "concurrency": args.concurrency,
+    }, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------- 서빙 확인 · 엔진 정체 감시
+def cmd_serve_check(args):
+    """이 노드의 alpha vLLM 서버 프로세스가 측정 조건으로 떠 있는지 — 인자와 환경변수를 프로세스에서 직접 읽는다.
+
+    `VLLM_ENFORCE_STRICT_TOOL_CALLING=0` 이 빠지면 strict 도구 (구조화 출력 · IPI) 가 제약 디코딩으로 생성돼 통과율이 학습 경로보다 부풀려진다 (GATES G3).
+    """
+    found = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = [c.decode(errors="replace") for c in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0") if c]
+            if "--served-model-name" not in cmd or "--port" not in cmd:
+                continue
+            port = int(cmd[cmd.index("--port") + 1])
+            if port not in args.ports:
+                continue
+            env = dict(e.split("=", 1) for e in open(f"/proc/{pid}/environ", "rb").read().decode(errors="replace").split("\0") if "=" in e)
+        except (OSError, ValueError, IndexError):
+            continue
+        found.setdefault(port, []).append((int(pid), cmd, env))
+    problems, rows = [], {}
+
+    def arg(cmd, name):
+        return cmd[cmd.index(name) + 1] if name in cmd and cmd.index(name) + 1 < len(cmd) else None
+
+    for port in args.ports:
+        procs = found.get(port) or []
+        if len(procs) != 1:
+            problems.append(f"포트 {port}: 서버 프로세스 {len(procs)} 개")
+            continue
+        pid, cmd, env = procs[0]
+        got = {"pid": pid, "strict_env": env.get("VLLM_ENFORCE_STRICT_TOOL_CALLING"), "tool_parser": arg(cmd, "--tool-call-parser"),
+               "auto_tool_choice": "--enable-auto-tool-choice" in cmd, "reasoning_parser": arg(cmd, "--reasoning-parser"),
+               "max_model_len": arg(cmd, "--max-model-len"), "ssm_dtype": arg(cmd, "--mamba-ssm-cache-dtype"),
+               "prefix_caching": "--enable-prefix-caching" in cmd, "model": next((c for c in cmd if c.rstrip("/") == args.ckpt.rstrip("/")), None)}
+        want = {"strict_env": "0", "tool_parser": "qwen3_xml", "auto_tool_choice": True, "reasoning_parser": "nemotron_v3",
+                "max_model_len": str(args.max_len), "ssm_dtype": "float32", "prefix_caching": False, "model": args.ckpt}
+        diff = {k: got[k] for k in want if (got[k].rstrip("/") if isinstance(got[k], str) else got[k]) != (want[k].rstrip("/") if isinstance(want[k], str) else want[k])}
+        rows[port] = got
+        if diff:
+            problems.append(f"포트 {port}: 기대와 다른 값 {diff}")
+    print(json.dumps({"host": os.uname().nodename, "servers": rows, "problems": problems}, ensure_ascii=False))
+    sys.exit(1 if problems else 0)
+
+
+_METRIC_RE = {k: re.compile(r"^vllm:%s(?:\{[^}]*\})?\s+([0-9.eE+-]+)\s*$" % k, re.M) for k in ("generation_tokens_total", "num_requests_running", "num_requests_waiting")}
+
+
+def cmd_watch_engines(args):
+    """엔진마다 `/metrics` 를 주기적으로 읽어 적고, 요청을 잡은 채 생성 토큰이 늘지 않는 엔진이 있으면 표지 파일을 쓴다.
+
+    벤치 서빙은 FlashInfer GDN prefill 커널을 쓴다 (학습 레시피는 triton) — 엔진 하나가 요청을 잡고 멈춘 선례가 있다 (KNOWN_ISSUES 11-01:
+    `generation_tokens_total` 불변 · 실행기에 시간 제한이 없어 1 시간 40 분 정지). 표지 파일을 보고 멈추는 것은 실행기다.
+    """
+    import urllib.request
+
+    def read(url):
+        txt = urllib.request.urlopen(url.rstrip("/") + "/metrics", timeout=10).read().decode(errors="replace")
+        found = {k: rx.findall(txt) for k, rx in _METRIC_RE.items()}
+        missing = [k for k, v in found.items() if not v]
+        if missing:  # 지표 이름이 다르면 진척이 늘 0 으로 보여 정체를 영영 못 잡는다 — 읽기 실패로 친다
+            raise KeyError(f"metric missing: {missing}")
+        return {k: sum(float(x) for x in v) for k, v in found.items()}
+
+    last, err_since = {}, {}
+    t_end = time.time() + args.max_seconds if args.max_seconds else None
+    while True:
+        now = time.time()
+        line = {"t": round(now, 1)}
+        stalled = []
+        for url in args.urls:
+            try:
+                vals = read(url)
+            except Exception as e:  # noqa: BLE001 — 읽지 못한 것도 기록한다. 계속 못 읽으면 (엔진이 죽었거나 지표 이름이 다르다) 정체와 같이 표지를 쓴다
+                err_since.setdefault(url, now)
+                line[url] = {"error": f"{type(e).__name__}: {e}"[:120], "unreadable_s": round(now - err_since[url])}
+                if now - err_since[url] >= args.stall_seconds:
+                    stalled.append({"url": url, "unreadable_s": round(now - err_since[url]), "error": line[url]["error"]})
+                continue
+            err_since.pop(url, None)
+            tok, run = vals["generation_tokens_total"], vals["num_requests_running"]
+            prev = last.get(url)
+            if prev is None or tok != prev[0] or run == 0:
+                last[url] = (tok, now)
+            idle = now - last[url][1]
+            line[url] = {"tokens": tok, "running": run, "waiting": vals["num_requests_waiting"], "no_progress_s": round(idle)}
+            if run > 0 and idle >= args.stall_seconds:
+                stalled.append({"url": url, "running": run, "tokens": tok, "no_progress_s": round(idle)})
+        with open(args.log, "a") as f:
+            f.write(json.dumps(line) + "\n")
+        if stalled and not os.path.exists(args.flag):
+            with open(args.flag, "w") as f:
+                json.dump({"time": time.strftime("%F %T"), "stalled": stalled}, f, ensure_ascii=False)
+        if t_end and time.time() >= t_end:
+            break
+        time.sleep(args.interval)
+
+
+def cmd_wait_idle(args):
+    """엔진이 전부 빌 때까지 (돌고 있는 · 기다리는 요청 0) 기다린다. 실패한 풀의 롤아웃이 agent 서버에 남아 다음 풀의 엔진 · sandbox 부하에 섞이지 않게 한다.
+
+    `--quiet-seconds` 동안 계속 비어 있어야 한다 (여러 턴 롤아웃은 채점 · 컴파일 사이에 엔진이 잠깐 빈다). 시간 안에 비지 않으면 1.
+    """
+    import urllib.request
+
+    t_end = time.time() + args.timeout
+    quiet_since = None
+    last = None
+    while True:
+        busy = 0.0
+        try:
+            for url in args.urls:
+                txt = urllib.request.urlopen(url.rstrip("/") + "/metrics", timeout=10).read().decode(errors="replace")
+                for k in ("num_requests_running", "num_requests_waiting"):
+                    found = _METRIC_RE[k].findall(txt)
+                    if not found:
+                        raise KeyError(f"metric missing: {k}")
+                    busy += sum(float(x) for x in found)
+        except Exception as e:  # noqa: BLE001 — 읽지 못하면 비었다고 보지 않는다
+            busy, last = float("inf"), f"{type(e).__name__}: {e}"[:160]
+        now = time.time()
+        quiet_since = (quiet_since or now) if busy == 0 else None
+        if quiet_since is not None and now - quiet_since >= args.quiet_seconds:
+            print(json.dumps({"idle": True, "waited_s": round(now - (t_end - args.timeout))}))
+            sys.exit(0)
+        if now >= t_end:
+            print(json.dumps({"idle": False, "busy": None if busy == float("inf") else busy, "error": last, "waited_s": args.timeout}))
+            sys.exit(1)
+        time.sleep(args.interval)
 
 
 # ---------------------------------------------------------------- 자가 시험
@@ -1032,7 +1727,121 @@ def cmd_self_test(_args):
     m2 = [{"role": "developer", "content": [{"type": "text", "text": "s"}]}, {"role": "user", "content": "u"},
           {"role": "assistant", "content": None, "tool_calls": []}, {"role": "tool", "content": "r"}]
     assert prompt_key(m1) == prompt_key(m2) != prompt_key(m1[1:])
-    print("self-test OK (표본 · 행 준비 · 집계 · 일정 해법 · 스키마 생성 · 프롬프트 키)")
+    # 7) 잘림 구분: 전부 실패한 행을 생성 상한 때문인지로 가른다 · Lean 은 시도마다의 응답을 본다 (마지막 턴만 보면 앞 턴의 잘림이 안 보인다)
+    rows = ([row(0, i, 0.0, inc="max_output_tokens") for i in range(4)] + [row(1, i, 0.0, inc="max_output_tokens" if i < 2 else None) for i in range(4)]
+            + [row(2, i, 0.0) for i in range(4)] + [row(3, i, float(i == 0)) for i in range(4)])
+    s = summarize(rows, 4, mult={0: {"a": 1}, 1: {"a": 1, "b": 2}, 2: {"a": 1}, 3: {"a": 5}}, group=16)
+    assert s["all_fail_rows_by_truncation"] == {"all_truncated": 1, "half_or_more_truncated": 1, "none_truncated": 1}, s["all_fail_rows_by_truncation"]
+    assert s["rollout_outcome"] == {"fail_truncated": 6, "fail_complete": 9, "pass_complete": 1} and s["truncated_rollouts"] == 6, s["rollout_outcome"]
+    bw = s["blend_weighted"]  # 원천 블렌드마다 따로: a 는 네 행 (줄 수 1 · 1 · 1 · 5), b 는 한 행뿐 (전부 실패)
+    assert abs(s["frac_mixed"] - 0.25) < 1e-9 and abs(bw["a"]["frac_mixed"] - 5 / 8) < 1e-9 and abs(bw["a"]["mean_reward"] - (5 * 0.25) / 8) < 1e-9 and bw["a"]["rows"] == 4, bw
+    assert bw["b"] == {"rows": 1, "weight_sum": 2.0, "mean_reward": 0.0, "frac_mixed": 0.0}, bw
+    assert summarize(rows, 4)["blend_weighted"] is None
+    assert s["frac_mixed_ci95"][0] > 0 and s["frac_mixed_ci95"][1] < 1 and wilson(0, 256)[1] > 0.01 and wilson(0, 256)[0] == 0.0
+    lean = {"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 0.0, "proof_status": "failed", "total_turns": 2,
+            "response": {"output": [{"type": "message", "content": [{"text": "x"}]}], "usage": {"output_tokens": 7}, "incomplete_details": None},
+            "all_attempts": [{"turn_index": 0, "proof_status": "timeout", "response": {"usage": {"output_tokens": 100}, "incomplete_details": {"reason": "max_output_tokens"}}},
+                             {"turn_index": 1, "proof_status": "failed", "response": {"usage": {"output_tokens": 7}, "incomplete_details": None}}]}
+    g = gen_stats(lean)
+    assert g["output_tokens"] == 107 and g["truncated"] and g["max_call_output_tokens"] == 100 and g["call_incomplete"] == ["max_output_tokens", None], g
+    sl = summarize([lean], 1)
+    assert sl["env_detail"]["attempt_turns"]["0"] == {"n": 1, "tok_p50": 100, "tok_p90": 100, "tok_max": 100, "truncated": 1}, sl["env_detail"]
+    assert any("timeout" in x for x in infra_problems(sl)) and not infra_problems(summarize([row(0, 0, 1.0)], 1)), infra_problems(sl)
+    # 재확인 결과가 있을 때: 다시 해도 timeout 이면 표지 없음 · 다시 해도 error 면 표지 (sandbox 쪽 실패) · 사후 대조 실패도 표지
+    sl["lean_recheck"] = {"attempts_rechecked": 1, "by_status": {"timeout": {"timeout": 1}}}
+    assert not infra_problems(sl), infra_problems(sl)
+    le = json.loads(json.dumps(lean)); le["all_attempts"][0]["proof_status"] = "error"
+    se = summarize([le], 1)
+    se["lean_recheck"] = {"attempts_rechecked": 1, "by_status": {"error": {"error": 1}}}
+    assert any("sandbox 오류" in x for x in infra_problems(se)), infra_problems(se)
+    assert any("사후 대조" in x for x in infra_problems(dict(sl, sandbox_canary_post="1"))) and not infra_problems(dict(sl, sandbox_canary_post="0"))
+    py = dict(row(0, 0, 0.0), tool_request_timeout_count=1, tool_timeout_count=0, delegated_response={"library_reward": 0.0, "extracted_answer": None, "judge_evaluations": None})
+    sp = summarize([py], 1)
+    assert sp["env_detail"]["extracted_answer_missing"] == 1 and sp["env_detail"]["library_reward"] == {"0.0": 1} and any("도구 요청" in x for x in infra_problems(sp)), sp["env_detail"]
+    assert sp["env_detail"]["tool_request_timeout_count"] == {"rollouts_with_any": 1, "total": 1, "failed_rollouts_with_any": 1}, sp["env_detail"]
+    # 8) 반복 수 외삽: 통과율이 0.05 인 행뿐이면 8 회에서 섞이는 비율 0.337 → 16 회 0.560 (하한 관계와 맞춤값 확인)
+    h8 = {k: 1e6 * math.comb(8, k) * 0.05 ** k * 0.95 ** (8 - k) for k in range(9)}
+    e = mixed_fraction_at(h8, 8, 16)
+    assert abs(e["fit_at_n"] - (1 - 0.95 ** 8 - 0.05 ** 8)) < 5e-3 and abs(e["at_m"] - (1 - 0.95 ** 16 - 0.05 ** 16)) < 0.03 and e["at_m"] > e["fit_at_n"], e
+    # 256 행의 실제 크기 표본: bootstrap 구간이 외삽값과 참값 (0.560) 을 담고, 폭이 0 이 아니다. 같은 입력은 같은 구간 (seed 고정)
+    rnd = random.Random(3)
+    h256 = collections.Counter(sum(rnd.random() < 0.05 for _ in range(8)) for _ in range(256))
+    e2, e3 = mixed_fraction_at(h256, 8, 16), mixed_fraction_at(h256, 8, 16)
+    lo, hi = e2["at_m_ci95"]
+    assert lo <= e2["at_m"] <= hi and lo < 0.560 < hi and 0.02 < hi - lo < 0.4 and e2 == e3, e2
+    assert vs_threshold([0.11, 0.2], 0.10) == "above" and vs_threshold([0.01, 0.09], 0.10) == "below" and vs_threshold([0.08, 0.2], 0.10) == "straddles" and vs_threshold(None, 0.1) is None
+    sm = summarize([row(t, i, float(i < (t % 3))) for t in range(64) for i in range(8)], 8, group=16)  # 행의 2/3 가 섞인다
+    vt = sm["mixed_vs_threshold"]
+    assert (vt["measured_ci95"], vt["group_bound_vs"], vt["group_extrapolated_ci95"]) == ("above", "above", "above"), vt
+    # 그룹 범위: 8 → 16 회의 상수는 2 (드문 성공은 뽑는 수에 비례). 전부 실패한 256 행은 below, 16 행은 표본이 작아 straddles (bootstrap 구간처럼 폭 0 이 되지 않는다)
+    gb = group_bound([0.0, 0.04], 8, 16)
+    assert gb[0] == 0.0 and abs(gb[1] - 0.08) < 1e-4 and group_bound([0.3, 0.6], 8, 16)[1] == 1.0 and group_bound([0.1, 0.2], 8, 8) == [0.1, 0.2], gb
+    assert all(1 - p ** 16 - (1 - p) ** 16 <= 2 * (1 - p ** 8 - (1 - p) ** 8) + 1e-12 for p in [j / 1000 for j in range(1, 1000)])
+    z256 = summarize([row(t, i, 0.0) for t in range(256) for i in range(8)], 8, group=16)["mixed_vs_threshold"]
+    z16 = summarize([row(t, i, 0.0) for t in range(16) for i in range(8)], 8, group=16)["mixed_vs_threshold"]
+    assert group_bound([0.0, 0.2], 1, 16) is None and summarize([row(0, 0, 0.0)], 1, group=16)["mixed_vs_threshold"]["group_bound_vs"] is None
+    assert (z256["measured_ci95"], z256["group_bound_vs"]) == ("below", "below") and (z16["measured_ci95"], z16["group_bound_vs"]) == ("straddles", "straddles"), (z256, z16)
+    # 9) 벌점 형식 (글 규칙): 사고를 답에 그대로 복사 · 빈 최종 답 · 마지막이 도구 호출이면 빈 답이 아니다
+    dup = {"response": {"output": [{"type": "reasoning", "summary": [{"text": " same "}]}, {"type": "message", "content": [{"text": "same"}]}]}}
+    empty = {"response": {"output": [{"type": "reasoning", "summary": [{"text": "r"}]}]}}
+    call = {"response": {"output": [{"type": "reasoning", "summary": [{"text": "r"}]}, {"type": "function_call", "name": "f", "arguments": "{}"}]}}
+    tag = {"response": {"output": [{"type": "message", "content": [{"text": "a</think>b"}]}]}}
+    assert penalty_like(dup) == {"duplicated_reasoning"} and penalty_like(empty) == {"empty_final_answer"} and penalty_like(call) == set() and penalty_like(tag) == {"think_tag_in_text"}
+    # 10) 도구 정의 서명: 이름 · 설명 · strict 값 · 스키마가 같으면 같고, strict 값이나 설명이 바뀌면 다르다 (입력 행은 Responses 형식, 요청은 chat 형식)
+    t_resp = [{"type": "function", "name": "f", "description": "d", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}, "strict": True}]
+    t_chat = [{"type": "function", "function": {"name": "f", "description": "d", "strict": True, "parameters": {"properties": {"a": {"type": "string"}}, "type": "object"}}}]
+    assert tools_signature(t_resp) == tools_signature([t["function"] for t in t_chat]) != tools_signature([dict(t_resp[0], strict=False)])
+    assert tools_signature(t_resp) != tools_signature([dict(t_resp[0], description="other")])
+    # 11) ARC 공백 무시 재채점: 붙여 쓴 정답만 더 센다 (틀린 답 · 이미 통과한 답 · boxed 없는 답은 세지 않는다)
+    def arc(t, reward, text):
+        return {"_ng_task_index": t, "_ng_rollout_index": 0, "reward": reward, "response": {"output": [{"type": "message", "content": [{"text": text}]}]}}
+    grid = [{"expected_output": [[1, 2], [3, 4]]}] * 5
+    ws = arc_ws_rescore([arc(0, 0.0, "x \\boxed{12\n34}"), arc(1, 0.0, "\\boxed{12\n35}"), arc(2, 1.0, "\\boxed{1 2\n3 4}"), arc(3, 0.0, "12\n34"), arc(4, 0.0, "\\boxed{1,2\n3,4}")], grid)
+    assert ws == {"extra_pass_if_whitespace_ignored": 2, "mean_reward_if_counted": 3 / 5}, ws
+    # 12) 문턱 분류: 실패의 원인을 가른다 (4 회차 독립 검토) — 인프라 표지 · 잘림 주도 · 채점기 표기가 있으면 "신호 부족 후보" 가 아니다
+    z = summarize([row(t, i, 0.0) for t in range(256) for i in range(8)], 8, group=16)
+    assert z["all_fail_rows_by_truncation"] == {"none_truncated": 256}, z["all_fail_rows_by_truncation"]
+    cls = lambda **kw: signal_verdict({**z, "infra_problems": [], **kw})  # noqa: E731
+    assert cls()["class"] == "below_mostly_fail" and cls()["below_drivers"] == [] and cls()["all_fail_rows_with_truncation"] == 0 and cls()["all_fail_share"] == 1.0
+    assert cls(infra_problems=["x"])["class"] == "infra_flagged"
+    # 일부만 잘린 행도 센다: 행마다 8 번 중 3 번 잘린 256 행 — 상한을 풀면 전부 달라질 수 있다 (5 회차 독립 검토 5-1)
+    v = cls(all_fail_rows_by_truncation={"some_truncated": 256})
+    assert (v["class"], v["below_drivers"], v["all_fail_rows_with_truncation"]) == ("below_conditional", ["truncation"], 256), v
+    # 잘린 시도가 있는 행이 적으면 섞인 행으로 쳐도 문턱 아래다 (3/256 → 그룹 범위 상한 < 0.10), 많으면 아니다 (12/256)
+    v3, v12 = cls(all_fail_rows_by_truncation={"all_truncated": 3, "none_truncated": 253}), cls(all_fail_rows_by_truncation={"half_or_more_truncated": 12, "none_truncated": 244})
+    assert v3["class"] == "below_mostly_fail" and v3["group_bound_if_those_rows_mixed"][1] < 0.10 <= v12["group_bound_if_those_rows_mixed"][1] and v12["class"] == "below_conditional", (v3, v12)
+    # 전부 통과로 포화한 풀은 "신호 부족" 이 아니라 "포화" 다 (5-2). 전부 실패가 몇 행 잘려도 그 수가 적으면 그대로다
+    sat = summarize([row(t, i, 1.0) for t in range(256) for i in range(8)], 8, group=16)
+    assert signal_verdict({**sat, "infra_problems": []})["class"] == "below_mostly_pass" and signal_verdict({**sat, "infra_problems": []})["all_pass_share"] == 1.0
+    # 잘렸는데 통과한 시도가 있는 전부 통과 행도 센다 (6-1) · 둘로 갈린 풀은 방향 이름만 받고 두 비율이 같이 나온다 (6-2)
+    satc = summarize([row(t, i, 1.0, inc="max_output_tokens" if i == 0 else None) for t in range(256) for i in range(8)], 8, group=16)
+    assert satc["all_pass_rows_with_truncation"] == 256 and sat["all_pass_rows_with_truncation"] == 0, satc["all_pass_rows_with_truncation"]
+    v = signal_verdict({**satc, "infra_problems": []})
+    assert (v["class"], v["below_drivers"], v["all_pass_rows_with_truncation"]) == ("below_conditional", ["truncation"], 256), v
+    bim = summarize([row(t, i, 1.0 if t < 128 else 0.0 if t < 253 else float(i == 0)) for t in range(256) for i in range(8)], 8, group=16)
+    v = signal_verdict({**bim, "infra_problems": []})
+    assert v["class"] == "below_mostly_pass" and v["all_pass_share"] == 0.5 and abs(v["all_fail_share"] - 125 / 256) < 1e-12, v
+    mostly = summarize([row(t, i, 0.0 if t < 3 else 1.0) for t in range(256) for i in range(8)], 8, group=16)
+    assert signal_verdict({**mostly, "infra_problems": [], "all_fail_rows_by_truncation": {"all_truncated": 3}})["class"] == "below_mostly_pass"
+    big = [{"expected_output": [[1, 2], [3, 4]]}] * 256
+
+    def arcr(t, i, reward, text):
+        return dict(arc(t, reward, text), _ng_rollout_index=i)
+    glued = [arcr(t, i, 0.0, "\\boxed{12\n34}" if (t < 64 and i == 0) else "\\boxed{12\n35}") for t in range(256) for i in range(8)]  # 64 행은 붙여 쓴 정답이 한 번씩 — 채점기는 전부 0
+    wsg = arc_ws_rescore(glued, big, repeats=8, group=16, threshold=0.10)
+    assert wsg["extra_pass_if_whitespace_ignored"] == 64 and wsg["mixed_if_counted"]["frac_mixed"] == 0.25 and wsg["mixed_if_counted"]["measured_ci95"] == "above", wsg
+    v = cls(arc_ws_insensitive=wsg)
+    assert (v["class"], v["below_drivers"]) == ("below_conditional", ["grader_notation"]), v
+    wrong = arc_ws_rescore([arcr(t, i, 0.0, "\\boxed{12\n35}") for t in range(256) for i in range(8)], big, repeats=8, group=16, threshold=0.10)
+    assert wrong["mixed_if_counted"]["group_bound_vs"] == "below" and cls(arc_ws_insensitive=wrong)["class"] == "below_mostly_fail"
+    assert cls(arc_ws_insensitive=wsg, all_fail_rows_by_truncation={"some_truncated": 256})["below_drivers"] == ["truncation", "grader_notation"]
+    assert signal_verdict({**sm, "infra_problems": []})["class"] == "signal" and signal_verdict({**sm, "infra_problems": ["x"]})["class"] == "infra_flagged"
+    z16s = summarize([row(t, i, 0.0) for t in range(16) for i in range(8)], 8, group=16)
+    assert signal_verdict({**z16s, "infra_problems": []})["class"] == "borderline"  # 전부 실패해도 16 행으로는 "신호 부족" 에 닿지 못한다
+    z64 = summarize([row(t, i, 0.0) for t in range(64) for i in range(8)], 8, group=16)
+    z128 = summarize([row(t, i, 0.0) for t in range(128) for i in range(8)], 8, group=16)
+    assert signal_verdict({**z64, "infra_problems": []})["class"] == "borderline" and signal_verdict({**z128, "infra_problems": []})["class"] == "below_mostly_fail"
+    print("self-test OK (표본 · 행 준비 · 집계 · 일정 해법 · 스키마 생성 · 프롬프트 키 · 잘림 구분 · Lean 시도 · 외삽 · 벌점 형식 · 도구 서명 · ARC 재채점 · 블렌드별 가중 · bootstrap 구간 · 그룹 범위 · 문턱 분류 · 재확인 뒤 표지)")
 
 
 def main():
@@ -1053,6 +1862,7 @@ def main():
     p.add_argument("--seed", type=int, default=20261210)
     p.add_argument("--cap", type=int, default=32768, help="생성 상한 (레시피의 max_new_tokens)")
     p.add_argument("--ignore-row-cap", action="store_true", help="행의 max_output_tokens 를 무시하고 생성 상한만 쓴다 (대조 갈래)")
+    p.add_argument("--n-override", nargs="*", help="풀별 표본 수 — 예: lean=128")
     p.add_argument("--pools", nargs="+", default=["arc_trans", "arc_induct", "calendar", "so_v4", "ipi"])
     p.set_defaults(fn=cmd_build_input)
     p = sub.add_parser("stub-server")
@@ -1068,7 +1878,9 @@ def main():
     p.add_argument("--expect-max-tokens", type=int)
     p.add_argument("--expect-tools", type=int, choices=[0, 1])
     p.add_argument("--require-matched", action="store_true")
-    p.add_argument("--uncapped-prefix", help="이 문구로 시작하는 user 메시지의 요청은 생성 상한 없이 와야 한다 (Lean 교정 턴)")
+    p.add_argument("--uncapped-prefix", help="이 문구로 시작하는 user 메시지의 요청은 교정 턴이다 (Lean) — 상한은 --correction-max-tokens 와 같아야 한다")
+    p.add_argument("--correction-max-tokens", type=int, help="교정 턴 요청의 기대 상한. 없으면 상한 없이 와야 한다 (upstream 기본 동작)")
+    p.add_argument("--tools-from", help="입력 행 파일 — 요청의 도구 정의 서명을 행과 대조한다")
     p.set_defaults(fn=cmd_stub_check)
     p = sub.add_parser("build-controls")
     p.add_argument("--input", required=True, help="build-input 의 --out 디렉토리")
@@ -1079,6 +1891,8 @@ def main():
     p = sub.add_parser("controls-result")
     p.add_argument("dir")
     p.add_argument("--json")
+    p.add_argument("--pools", nargs="+", help="대조가 있어야 하는 풀 (없으면 대본이 만들어진 풀만 본다)")
+    p.add_argument("--min-rows", type=int, default=8, help="양성 · 음성 갈래의 최소 행 수")
     p.set_defaults(fn=cmd_controls_result)
     p = sub.add_parser("check")
     p.add_argument("rollouts")
@@ -1093,7 +1907,41 @@ def main():
     p.add_argument("--repeats", type=int, required=True)
     p.add_argument("--pools", nargs="+", default=list(POOLS))
     p.add_argument("--json")
+    p.add_argument("--group", type=int, default=16, help="학습의 그룹 크기 (num_generations_per_prompt) — mixed 외삽의 기준")
+    p.add_argument("--strict-infra", action="store_true", help="인프라 실패 표지가 있으면 4 로 끝난다")
+    p.add_argument("--threshold", type=float, default=0.10, help="성공 · 실패가 섞이는 행의 비율에 대한 채택 문턱 (P0-5: 10%%)")
+    p.add_argument("--canary-post", default=None, help="sandbox 사후 대조의 종료 코드 (0 이 아니면 sandbox 풀에 표지). 돌지 않았으면 none")
     p.set_defaults(fn=cmd_analyze)
+    p = sub.add_parser("ref-check")
+    p.add_argument("--ref", required=True)
+    p.add_argument("--cur", required=True)
+    p.add_argument("--pools", nargs="+", required=True)
+    p.set_defaults(fn=cmd_ref_check)
+    p = sub.add_parser("eta")
+    p.add_argument("path")
+    p.add_argument("--seconds", type=float, required=True, help="스모크의 벽시계 시간")
+    p.add_argument("--rollouts", type=int, required=True, help="본 측정의 롤아웃 수")
+    p.add_argument("--concurrency", type=int, required=True)
+    p.set_defaults(fn=cmd_eta)
+    p = sub.add_parser("serve-check")
+    p.add_argument("--ports", type=int, nargs="+", required=True)
+    p.add_argument("--max-len", type=int, required=True)
+    p.add_argument("--ckpt", required=True)
+    p.set_defaults(fn=cmd_serve_check)
+    p = sub.add_parser("wait-idle")
+    p.add_argument("--urls", nargs="+", required=True)
+    p.add_argument("--quiet-seconds", type=float, default=0)
+    p.add_argument("--timeout", type=float, default=300)
+    p.add_argument("--interval", type=float, default=5)
+    p.set_defaults(fn=cmd_wait_idle)
+    p = sub.add_parser("watch-engines")
+    p.add_argument("--urls", nargs="+", required=True, help="엔진 주소 (http://host:port — /v1 없이)")
+    p.add_argument("--log", required=True)
+    p.add_argument("--flag", required=True, help="정체를 찾으면 쓰는 표지 파일")
+    p.add_argument("--stall-seconds", type=int, default=600)
+    p.add_argument("--interval", type=int, default=30)
+    p.add_argument("--max-seconds", type=int, help="시험용 — 이 시간이 지나면 끝난다")
+    p.set_defaults(fn=cmd_watch_engines)
     p = sub.add_parser("self-test")
     p.set_defaults(fn=cmd_self_test)
     args = ap.parse_args()
