@@ -67,7 +67,7 @@ Ultra RL 블렌드는 **이미 NeMo Gym 실행 형식**(행별 `agent_ref` 라�
 
 - identity RL 은 **SFT identity 주입 이후에만** 보상 신호가 생긴다 (콜드 정책은 alpha-banana 를 모름).
 - `Nemotron-RLHF-GenRM-v1`·`Safety-v1` 은 RL 프롬프트 뱅크가 아니라 RM 학습용이다.
-- `Nemotron-RL-ARC-AGI-v1` 은 라이선스 `pending-legal-review` — 블렌드 내 nvarc 행(각 ~2%) 사용 전 법무 확인 필요.
+- **(2026-12-10 사용자 결정, `RL_PLAN.md` 결정 103: 연구용이라 라이선스와 무관하게 학습에 쓴다.)** `Nemotron-RL-ARC-AGI-v1` 은 라이선스 `pending-legal-review` — 블렌드 내 nvarc 행(각 ~2%) 사용 전 법무 확인 필요.
 
 ## 4. 미결 (후속 단계로 이관)
 
@@ -407,3 +407,24 @@ ns_tools · swerl_gen 행의 일치 288 · 315 건은 같은 문제 글 · 같�
 - §5.4 표의 STEM 객관식 원천 "Ultra · Super · Nano · knowledge-mcqa" — STEM 의 mcqa 26,613 행은 **전부 NVIDIA 블렌드에 있는 프롬프트** 다. `knowledge-mcqa` 단독 원천에서 학습 프롬프트와 같은 행은 2,553 뿐이다.
 - §6 의 "재지 않은 것: 도구 teacher 블렌드와 HF 원본의 행 단위 겹침" — 쟀다. 도구 teacher 의 tau 피벗 14,262 행 중 HF `Conversational-Tool-Use-Pivot-v1` 과 같은 것은 4,832 다. 블렌드의 tau 풀 (고유 99,105) 과 HF 공개본 (96,968) 은 크기는 비슷하지만 대부분 다른 표본이다.
 - RL 폴더 밖: `SFT/Nemotron-Terminal-Synthetic-Tasks` 254,697 과제는 E2E RL 로 학습한 적이 없다 (SFT 궤적으로 139,669 과제 사용, `E2E_SANDBOX.md` §8.1). 자체 제작 `alpha_blends/convtool_e2e_v1` 7,483 행은 학습하지 않았다 (§7.3).
+
+### 8.4 미학습 풀의 학습 준비 실사 (2026-12-10, CPU · 읽기 전용, `RL_PLAN.md` 결정 103)
+
+Gym 은 고정 v0.6.0 (`3045a7933`). 프롬프트 토큰은 풀마다 무작위 300 행의 메시지 글 + 도구 정의를 MOPD1 학생 토크나이저로 센 값이다 (chat template 렌더 전이라 조금 작다, `toklen.py`).
+
+| 풀 | 행 | Gym 서버 · agent | 외부 의존 | 프롬프트 토큰 p50 / p99 / 최대 | 난이도 정보 | 학습 전에 할 일 |
+|---|---:|---|---|---|---|---|
+| ARC-AGI transductive | 10,000 (+ val 514) | `nvarc` `transductive.yaml` · `simple_agent` | 없음 (격자 비교) | 1,391 / 3,639 / 3,752 | `difficulty_bucket` hard 5,365 · medium 3,501 · easy 1,134 | alpha 통과율 측정 |
+| ARC-AGI inductive | 10,000 (+ val 514) | `nvarc` `inductive.yaml` | 없음 — 모델이 낸 `transform()` 을 Gym 호스트의 제한된 하위 프로세스에서 실행 (30 s) | 2,000 / 3,542 / 4,389 | 같음 | alpha 통과율 측정 |
+| 구조화 출력 v4 (`tool_calling_extraction`) | 8,783 | `structured_outputs` `structured_outputs_v4.yaml` · `non_executing_simple_agent` | 없음 | 6,290 / 11,659 / 12,349 | 없음 | 통과율 측정 |
+| indirect prompt injection | 1,272 (+ Ultra `mopd` 고유 893) | `indirect_prompt_injection` · `simple_agent` `max_steps: 5` | 없음 (도메인 9 개의 도구를 서버 안에서 실행, 주입을 따랐는지 + 필요한 도구를 불렀는지로 채점) | 1,297 / 1,639 / 1,643 | 없음 | 통과율 측정 · 다중 턴 KL 확인 (R3) |
+| calendar v2 | 9,659 (+ val 256) | `calendar` `calendar_v2.yaml` | 없음 | 3,267 / 6,311 / 8,572 | 없음 | **보상 0 의 원인 진단이 먼저** (§5.3 — 초기 런에서 전부 0. 채점기는 마지막 출력에 본문이 없으면 0 을 준다) |
+| terminal 피벗 | 31,111 | `terminus_judge_string_only` (문자열) · alpha 플러그인 `alpha_terminus_judge` (judge) | judge 채점이면 Gemma | p50 9,363 · p99 47,034 · 최대 111,442 (§6) | alpha 전수 프로파일 있음 (§6: 문자열 0.7 에서 1 ~ 7/8 7,703 행 · judge 11,878 행) | 완료 선언 · 빈 대기 행 처리와 비중 결정 (단독 학습 두 번 실패, `KNOWN_ISSUES.md` 11-16 · 11-18) |
+| CFBench · SysBench | 1,121 · 1,010 | 서버 `verifif` (요청 모델 `TuringVIFRunRequest`) 는 있으나 **`turing_vif_simple_agent` 설정이 없다** | LLM judge (설정 기본은 정책 모델) | 3,309 / 42,230 / 59,957 · 3,114 / 17,356 / 28,227 | 없음 | agent 설정 추가 · Gemma judge 배선 · 통과율 측정 |
+| Lean (`math_formal_lean_refinement`) | 블렌드 고유 2,288 | `math_formal_lean_multi_turn.yaml` · `proof_refinement_agent` | **NeMo-Skills sandbox** (§5.9, gpu06) | — | Ultra · Super 참조 통과율 | gpu06 접속 복원 (2026-12-09 세션에서 이름이 풀리지 않음) |
+| python 도구 수학 (`ns_tools` math_tir) | 블렌드 고유 1,573 + `Math-v2` 3,867 | `ns_tools` | 같은 sandbox | — | 블렌드 몫만 | 같음 |
+| web_search-mcqa | 2,929 | alpha 플러그인 `alpha_web_search_mcqa` (결정 73) | **Tavily** (2026-11-20 기준 무료 월 1,000 크레딧) | 259 / 470 / 591 | Qwen3-32B 통과율 0.25 · 0.375 · 0.5 | 요금제 · 롤아웃당 검색 수 측정 |
+| `swerl_gen` | 블렌드 고유 1,185 | `swerl_gen` (`env: singularity`) | 인스턴스별 컨테이너 이미지 (보유 여부 미확인) | — | Super 참조 통과율 | 이미지 확보 여부 확인 |
+
+- 공개 블렌드에서 이 환경들의 몫 (`nemotron_blend_recipe.json` 집계): Ultra `rlvr1` — python 도구 수학 6.0% · nvarc 4.2% · calendar 0.9% · Lean 0.9%, Ultra `mopd` — IPI 2.3%, Super `rlvr1` ~ `rlvr3` — calendar 3.0 ~ 3.4% · `swerl_gen` 1.0 ~ 2.6% · Lean 0.8 ~ 1.1%. terminal 피벗 · 검색 · CFBench · SysBench · 구조화 출력 v4 행은 공개 블렌드에 없다.
+- CFBench · SysBench · ARC 는 Pai 판정 스위트 (`SFT_BENCHMARKS.md`) 에 없다 — 학습 효과는 풀에서 떼어 낸 검증 분할로만 볼 수 있다.
