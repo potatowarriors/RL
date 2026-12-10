@@ -312,7 +312,7 @@ CPU · 읽기 전용 실사. 원천 루트 `/home/work/Datasets/LL_datasets/post
 - **Search E2E 데이터 확보 · 전수 검사 (2026-11-20, CPU, `RL_PLAN.md` 결정 72)**: HF `nvidia/Nemotron-RL-knowledge-web_search-mcqa` (revision `41028dbc`, 카드 CC-BY-4.0 · Gym 설정은 Apache 2.0 로 적음) 를 `RL/Nemotron-RL-knowledge-web_search-mcqa/mcqa_search.jsonl` 로 내려받았다. 무결성: 세 파일 모두 HF 의 git blob oid 와 일치 (크기 + 내용, 3/3). **2,929 행 · 파싱 실패 0 · 중복 0** (카드 2,930 · Gym `train_metrics.json` 의 GitLab 판 2,907). 내용: OpenScienceReasoning-2 에서 거른 영어 객관식 (정답 A 774 · B 803 · C 758 · D 586 · F~J 8), 프롬프트 글자 수 p50 582 · 최대 2,280. 필드: `responses_create_params` (지시문 1 종 · 도구 `search` · `browse` · temperature 0.6 · `max_output_tokens` 32,768 · `parallel_tool_calls` false) · `expected_answer` · `task_difficulty_qwen3_32b_avg_8` (Qwen3-32B 8회 통과율, 값은 0.25 996 · 0.375 954 · 0.5 979 셋뿐). **`agent_ref` 가 없다** — 블렌드에 넣을 때 `google_search_simple_agent` 를 붙여야 한다. 검증 분할은 없다 (한 파일). 환경 Gym `google_search` (`verified: false`, 코드 판독): `search` = Google Custom Search JSON API (`google_api_key` · `google_cx`, 제한 10 s) · `browse` = 실제 웹 페이지를 가져와 본문 추출 (롤아웃 쪽에서 외부 망 필요) · 보상 = 마지막 답의 첫 `\boxed{…}` 가 정답 글자와 같으면 1 (judge 불필요). 검색이 실패해도 예외가 아니라 `Error: …` 문자열이 도구 결과로 간다 — 할당량이 바닥나면 런은 계속되고 보상만 떨어진다. 막힌 곳: **API 키 없음** (Pai `.env` 에는 HF · Gemini · Tavily · Anthropic 뿐). 재지 않은 것: alpha 통과율 · alpha SFT 와 STEM RL 데이터와의 질문 겹침 (원천이 OpenScienceReasoning-2) · 질문당 검색 호출 수 (비용) · `\boxed` 가 없을 때의 동작 (`parsed_option` 이 `str` 필드인데 `None` 이 들어간다 — 실행 미확인). 위 표 Search 행의 "RL 형식 0행" 은 이 줄로 대체한다. 피벗 (`search_pivot`) 행은 여전히 0 이다.
 - **`google_search` 환경의 검색 백엔드는 그대로 쓸 수 없다 (2026-11-20, 사용자 제보 → 공식 페이지 확인)**: Google Custom Search JSON API [개요 페이지](https://developers.google.com/custom-search/v1/overview) — "closed to new customers", 기존 고객은 **2027-01-01** 까지 전환, 요금 $5 / 1,000 질의 · **하루 상한 10k 질의**. Google 이 적은 대안: 50 도메인 이하는 Vertex AI Search, 전체 웹은 문의 양식 (요금 · 일정 공개 안 됨). upstream Gym main (`7bceb31f`, 2026-11-11) 도 여전히 `customsearch/v1` 을 부른다 — 제공되는 이전 경로가 없다. 상한 계산: 1 에폭 = 2,929 × 16 = 46,864 롤아웃, 하루 10k 상한이면 롤아웃당 검색 1회에 4.7일 · 3회에 14.1일 (한 step 1,024 롤아웃 기준 하루 9.8 step · 3.3 step) — **기존 고객 키가 있어도 일일 상한이 학습 속도를 정한다**. 롤아웃당 검색 횟수는 미측정 (참고: Gym 예시 롤아웃 5 개 평균 0.6회, Agentic-v2 search SFT 궤적 5,668 개는 도구 호출 평균 10.8 · p90 16 — 다중 홉 과제라 다름). 로컬 Gym 의 다른 검색 백엔드: `tavily_search` · `browsecomp_advanced_harness` = Tavily (Pai `.env` 에 키 있음 — **11-20 `GET /usage` 확인: 키 유효 · 요금제 Researcher (무료) 월 1,000 크레딧 · 사용 3 · 종량제 미설정** → 한 step 1,024 롤아웃도 못 채운다. `tavily_search` 의 호출 방식 (코드 판독): 도구 `web_search` · `find_in_page` · `scroll_page`, 검색은 `max_results=10` · `search_depth="advanced"` (검색당 2 크레딧, basic 은 1) · 제외 도메인 목록 (NVIDIA 내부 파일) · 키 여러 개 돌려 쓰기 · 한도 초과 시 재시도, 본문은 Tavily `extract` + 캐시, 채점은 LLM judge 또는 `Answer: … Confidence:` 완전 일치, 데이터는 NVIDIA 내부 GitLab 뿐. 공개 레시피 (Ultra · Super · Lightning) 는 검색을 `search_pivot` 단일 스텝으로만 쓰고 E2E 검색 환경을 쓰지 않는다) · `finance_sec_search` = SEC + 로컬 SQLite FTS5. Vertex AI Search 의 요금 · 인증 · 도메인 확인 요건은 공식 문서를 직접 읽지 못했다 (검색 요약만: 질의 1,000 건당 $1.5~4). 백엔드 선택은 열린 사용자 결정 (`STATUS.md`).
 - **검색 객관식 플러그인 1단계 (2026-11-20, CPU, 결정 73 · `GATES.md` WS1)**: `gym_plugins/resources_servers/alpha_web_search_mcqa/` — 데이터의 도구 (`search` · `browse`) 와 `\boxed` 글자 채점은 Gym `google_search` 그대로, `search` 만 Tavily (basic · 결과 10 건 · 건당 2,000 자 · 요약 답 `answer` 는 받지 않음). 데이터 2,929 행은 고치지 않고 통과 — 블렌드에서 `agent_ref` = `alpha_web_search_mcqa_simple_agent` 만 붙인다. 선택지 수 4지 2,911 · 10지 18 → **무작위 선택 기대 보상 0.249** (도구 없는 대조군의 바닥). 코드 판독 · 테스트로 확인한 원본 결함 넷: (1) `\boxed` 가 없는 답에 verify 가 pydantic 오류 → NeMo-RL 은 롤아웃 예외를 그대로 올린다 (2) `browse` · `search` 가 async 핸들러 안의 동기 호출 — 페이지 하나가 서버 전체를 세운다 (3) 본문 추출이 None 이면 AttributeError (4) verify 응답에 `expected_answer` 가 없다. 플러그인은 (1) 보상 0 (2) 스레드 풀 (3) `No text found` (4) 필드 추가로 처리했다. 원본에서 그대로 둔 것: 첫 `\boxed{…}` 가 정답과 완전히 같아야 1 (`\boxed{c}` · `\boxed{(C)}` 는 0 — 형식 탓 0 점의 비율은 실제 롤아웃으로 재야 한다) · browse 자르기 (10,000 단어를 넘으면 앞뒤 5,000 자, 그 아래는 통째 — 9,999 단어 페이지가 더 길게 들어간다). 한 문항 실측: 검색 결과 글 8,481 자 · 위키 본문 16,273 자. Tavily `GET /usage` 는 늦게 반영된다 (호출 5분 뒤 3 → 3, 약 1시간 반 뒤 4 로 확인) 이고 10분에 10회로 제한된다 — 크레딧은 응답의 `usage.credits` (verify 의 `num_search_credits`) 로 센다. **분당 한도**: 개발 키 (`tvly-dev-`, 지금 키) 100 회 · 운영 키 1,000 회 (유료 요금제 또는 종량제를 켜야 발급, [공식 문서](https://docs.tavily.com/documentation/rate-limits)) — 플러그인이 `search_max_per_minute` 로 호출을 고르게 띄우고 429 는 `search_rate_limit_max_wait_s` 까지 기다린다. 64 × 16 = 1,024 롤아웃 step 은 개발 키로는 검색 1회씩만 해도 10분이 넘는다. agent `max_steps` 10 은 잠정값이다.
-- 재지 않은 것: 도구 teacher 블렌드와 HF 원본의 행 단위 겹침 · τ³ 과제 단위 겹침 (키워드로만: airline 약 300 · retail 약 5,800 행) · HF 원본의 현재 상태.
+- 재지 않은 것 (**행 단위 겹침은 2026-12-10 에 쟀다 — §8**): 도구 teacher 블렌드와 HF 원본의 행 단위 겹침 · τ³ 과제 단위 겹침 (키워드로만: airline 약 300 · retail 약 5,800 행) · HF 원본의 현재 상태.
 - 공개 블렌드에는 `search_pivot_` · `terminus_judge_` · `terminal_multi_harness_*` · `droid_pivot_` 행이 없다 — `SPEC_rl_dataset_inventory.md` 의 해당 줄은 Ultra `mopd.yaml` 라우팅 패턴이다.
 - `SWE-Pivot-v1` 원본의 agent 이름 `single_step_tool_use_with_argument_comparison_swe` 는 Gym 설정에 없다. 같은 행이 Super `swe1.jsonl` 에 유효한 이름으로 들어 있다.
 
@@ -343,3 +343,67 @@ CPU · 읽기 전용 실사. 원천 루트 `/home/work/Datasets/LL_datasets/post
 - §5.8 의 "`workplace_assistant` = 단일 스텝 도구 호출" 은 틀렸다. 도구를 최대 6 스텝 실행하는 다단계 환경이다.
 - §6 표의 conversational tool-use 행: 피벗은 도구 teacher 400 이 이미 했다 (τ³ retail · airline 잡음 안). **Ultra 가 피벗으로 올렸다고 보고한 TauBench Telecom (55.7 → 82.7) 은 alpha 에서 미측정** 이다 — 평가 스크립트가 Telecom 을 건너뛴다 (상대역 엔드포인트가 도구 요청을 받지 않음, Pai `run_tau.sh`).
 - `conversational_tool_use_simulation` 로 만든 `alpha_blends/convtool_e2e_v1/` (학습 7,483 · 검증 300) 는 학습에 쓰지 않는다 — 보상을 믿을 수 없다는 판정 (`STATUS.md` 11-19, Gemma · Qwen3.8 스모크와 대화 판독).
+
+## 8. 학습 사용 현황 — 행 단위 대조 (2026-12-10, CPU · 읽기 전용)
+
+확보한 RL 데이터의 각 행이 **실제 학습 런이 받은 블렌드 파일** 에 들어 있는지 대조했다. 스크립트 · 원자료: `$NRL_ROOT/p0_measure/rl_data_usage_20261210/` (`overlap.py` · `pivot_sig.py` · `probe.py` · `peragent.py` 와 출력 `.txt`).
+
+- **런 쪽** (런 로그의 `DATA=` 로 확인한 18 파일): 도구 `teacher_tool_v1` · STEM `teacher_stem_v2` · General `teacher_general_v1` · Code·Math `s1` · `s2` · `s2r` · `s3` · `code_all` · `code_r2` · `math_all` · `mopd1_v1` · workplace `train.jsonl` · SWE E2E `teacher_swe_e2e_v1` · `solved_v1` / 폐기된 런 `teacher_swe_pivot_v1` · `teacher_terminal_pivot_v1` · `teacher_terminal_pivot_judge_v4` / 초기 RLVR `rlvr1_alpha_judgefree` (10-07 ~ 08 의 첫 RLVR 런과 속도 시험).
+- **키**: 단일 턴은 `input` 해시 또는 마지막 user 글 (공백 정규화), 다중 메시지 피벗은 메시지 글 전체 서명, SWE 는 `instance_id`, ExamQA 는 질문 글, Math-v2 는 풀 색인의 문제 정규화 (`teacher_pool_index.math_problem`).
+- **한계**: "블렌드에 들어간 행" 은 런이 실제로 뽑은 행의 **상한** 이다 (예: SWE E2E 는 블렌드 7,002 과제 중 일부만 방문했고 `s8` 은 217 과제). 프롬프트를 고쳐 넣은 행 (effort 마커 제거 등) 은 불일치로 센다.
+
+### 8.1 데이터셋별
+
+| 데이터셋 | 행 | 학습 블렌드에 든 행 | 비고 |
+|---|---:|---:|---|
+| `ARC-AGI-v1` | 20,000 (+ val 1,028) | **0** | 라이선스 확인 전 제외 (§3) |
+| `Agentic-Indirect-Prompt-Injection-v1` | 1,272 | **0** | Ultra `mopd` 의 같은 환경 2,000 행 (고유 893) 도 0 |
+| `knowledge-web_search-mcqa` | 2,929 | **0** | 플러그인 1단계 (결정 73) 까지, 통과율 측정 · 학습 없음 |
+| `CFBench-v1` · `SysBench-v1` | 1,121 · 1,010 | **0** | agent `turing_vif` (채점 서버가 달라 넣지 않음) |
+| `Instruction-Following-Calendar-v2` | 9,659 (+ val 256) | teacher · MOPD 런 **0** | 초기 RLVR 블렌드에만 910 — 모든 런에서 보상 0 이라 뺌 (§5.3) |
+| `Agentic-Terminal-Pivot-v1` | 31,111 | 채택 런 **0** · 폐기 런 9,314 | `p2` · `j1` (결정 69 로 접음), 21,797 은 어느 블렌드에도 없음 |
+| `RLHF-GenRM-v1` | 299,517 | 0 | GenRM 학습용 선호 데이터 (§3) |
+| `Safety-v1` | 89,068 | 0 (데이터셋으로는) | `agent_ref` 없는 선호 데이터. 프롬프트 글 4,680 개가 General 의 안전 행과 같다 |
+| `Identity-Following-v1` (NVIDIA) | 21,660 | 0 (데이터셋으로는) | alpha 는 자체 identity 를 쓴다. 프롬프트 글 687 개가 같다 |
+| `knowledge-mcqa` | 617,020 (+ val 68,553) | 2,553 (0.4%) | val 290 행도 학습 프롬프트와 같다 |
+| `Multi-subject-RLVR` (ExamQA) | 573,002 | 7,841 (1.4%) | Ultra `reasoning` 경유 5,183 + 직접 2,658 |
+| `Science-v1` | 150,644 | 7,909 (5.3%) | 주관식 2,659 + python 도구 5,250 |
+| `Agentic-Conversational-Tool-Use-Pivot-v1` | 96,968 | 4,832 (5.0%) | 초기 RLVR 블렌드에만 6,298, 없음 85,838 |
+| `Structured-Outputs-v2` | 62,696 | 3,946 (6.3%) | direct 1,232 / 28,145 · diversified 2,714 / 25,768 · **tool_calling_extraction 0 / 8,783** (`structured_outputs_v4`) |
+| `Free-Form-Formatting-v1` · `Citation-Formatting-v1` | 9,037 · 9,540 | 581 · 918 | |
+| `SWE-rebench-V2` · `SWE-Gym` | 32,079 · 2,438 | 인스턴스 7,032 · 515 | E2E 블렌드 (Ultra `swe`) · 피벗 경유 |
+| `litmus-bench` | train 5,232 · test 482 | 1,131 · 0 | 평가용. Ultra 블렌드의 rdkit 행으로 STEM 에 들어갔다 |
+| `instruction_following` | 46,391 | 20,413 (44%) | 초기 RLVR 에만 3,253 |
+| `ReasoningGym-v1` | 15,000 | 8,062 (54%) | |
+| `Math-v2` | 7,732 | math 2,632 / 3,865 | ns_tools (python 도구 수학) 3,867 행은 그 환경으로는 0 |
+| `QA-Abstention-v1` | 3,150 | 2,166 (69%) | |
+| `Adversarial-v1` = `InverseIFEval-v1` | 1,000 | 748 | 같은 프롬프트. 원본 agent `turing_vif` 로는 0 |
+| `MultiTurnChat-v1` · `Multichallenge-v1` | 2,011 · 2,118 | 1,700 · 1,685 | 같은 프롬프트 계열 |
+| `Agentic-Function-Calling-Pivot-v1` | 9,620 | 7,694 (80%) | = 블렌드의 toolcall_schema |
+| `Agentic-SWE-Pivot-v1` | 50,661 (고유 3,978) | 고유 3,658 · 폐기 런에만 310 | 없음 8 |
+| `coding-competitive_coding` | 23,971 | 23,883 | `validation.jsonl` 322 는 LCB v5 (벤치) |
+| `agent-workplace_assistant` | train 1,255 · val 545 | 1,255 · 0 | |
+| `alpha-RL-Identity-Following-v1` | 16,510 | 594 | |
+
+### 8.2 NVIDIA 블렌드 (Ultra · Super · Nano) 의 환경별 — 고유 프롬프트 기준
+
+| 환경 (agent) | 고유 | teacher · MOPD · E2E 런 | 초기 RLVR 에만 | 어디에도 없음 |
+|---|---:|---:|---:|---:|
+| tau 피벗 `single_step_tool_use_…` | 99,105 | 17,844 | 18,401 | 62,860 |
+| genrm (+ reasoning off) | 92,722 | 5,505 | 0 | 87,217 |
+| mcqa | 37,747 | 26,613 | 104 | 11,030 |
+| instruction_following | 36,343 | 20,413 | 3,253 | 12,677 |
+| structured_outputs v1 · v3 | 20,882 | 7,584 | 861 | 12,437 |
+| **calendar** | 6,111 | **0** | 910 | 5,201 |
+| **math_formal_lean_refinement** (Lean) | 2,288 | **0** | 0 | 2,288 |
+| **nvarc** inductive · transductive | 4,166 | **0** | 0 | 4,166 |
+| **indirect_prompt_injection** | 893 | **0** | 0 | 893 |
+| **ns_tools 수학 (math_tir)** · **swerl_gen** | 1,573 · 1,185 | 환경으로는 **0** | — | — |
+
+ns_tools · swerl_gen 행의 일치 288 · 315 건은 같은 문제 글 · 같은 인스턴스가 다른 환경으로 들어간 것이다. 나머지 환경 (math · code · reasoning_gym · swe_pivot · toolcall_schema · abstention · jailbreak 계열 · rdkit · workplace 등) 은 고유의 57 ~ 100% 가 들어갔다 (`peragent.txt`).
+
+### 8.3 정정 · 새로 확인한 것
+
+- §5.4 표의 STEM 객관식 원천 "Ultra · Super · Nano · knowledge-mcqa" — STEM 의 mcqa 26,613 행은 **전부 NVIDIA 블렌드에 있는 프롬프트** 다. `knowledge-mcqa` 단독 원천에서 학습 프롬프트와 같은 행은 2,553 뿐이다.
+- §6 의 "재지 않은 것: 도구 teacher 블렌드와 HF 원본의 행 단위 겹침" — 쟀다. 도구 teacher 의 tau 피벗 14,262 행 중 HF `Conversational-Tool-Use-Pivot-v1` 과 같은 것은 4,832 다. 블렌드의 tau 풀 (고유 99,105) 과 HF 공개본 (96,968) 은 크기는 비슷하지만 대부분 다른 표본이다.
+- RL 폴더 밖: `SFT/Nemotron-Terminal-Synthetic-Tasks` 254,697 과제는 E2E RL 로 학습한 적이 없다 (SFT 궤적으로 139,669 과제 사용, `E2E_SANDBOX.md` §8.1). 자체 제작 `alpha_blends/convtool_e2e_v1` 7,483 행은 학습하지 않았다 (§7.3).
