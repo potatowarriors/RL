@@ -1,0 +1,21 @@
+# 통과율 사전 측정용 Gym 모델 서버 — 생성 설정을 행이 정한다 (학습 경로와 같은 방식).
+# 학습은 NeMo-RL 이 행마다 temperature · top_p · max_output_tokens = min(행의 값, 생성 상한) 을 적어 보내고
+# (`nemo_rl/experience/rollouts.py`), 모델 서버는 덮어쓰지 않는다 (`alpha_vllm_model_for_training.yaml` 에 sampling_overrides 없음).
+# `alpha_vllm_model_p0_32k.yaml` 의 `sampling_overrides.max_tokens` 는 행의 상한을 덮어쓴다 — 행에 상한이 있는 풀
+# (indirect_prompt_injection 4,096) 은 그 설정으로 재면 학습과 다른 상한으로 재게 된다.
+# 측정 입력은 `tools/mixed_pool_profile.py build-input` 이 같은 규칙으로 행에 적는다.
+# 학습 설정과 다른 점: fleet 서버는 토큰 ID 를 주지 않는다 → return_token_id_information: false,
+# 이전 턴 추론은 reasoning_content 로 되돌려 보낸다 (p0 측정 설정과 같다).
+policy_model:
+  responses_api_models:
+    alpha_vllm_model:
+      entrypoint: app.py
+      base_url: ${policy_base_url}
+      api_key: ${policy_api_key}
+      model: ${policy_model_name}
+      return_token_id_information: false
+      uses_reasoning_parser: true
+      uses_interleaved_reasoning: true
+      chat_template_kwargs: null
+      extra_body: null
+      sampling_overrides: null

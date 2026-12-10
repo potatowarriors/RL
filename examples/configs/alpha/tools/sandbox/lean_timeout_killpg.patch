@@ -1,0 +1,19 @@
+--- a/main.py	2026-12-10 13:41:13.416308377 +0900
++++ b/main.py	2026-12-10 13:41:13.480307374 +0900
+@@ -563,6 +563,16 @@
+     Safely and aggressively kills a process and all its descendants.
+     This is the recommended approach for ensuring cleanup.
+     """
++    # alpha: the sandbox runs in an Apptainer PID namespace with the outer /proc bound in, so psutil
++    # (which reads /proc/<pid>) cannot find `proc.pid` and the tree was never killed. The Lean process
++    # is started with `preexec_fn=os.setsid`, so its pid is also its process group id.
++    try:
++        os.killpg(proc.pid, signal.SIGKILL)
++        return
++    except ProcessLookupError:
++        return
++    except Exception as e:
++        logging.error("killpg failed for %s, falling back to psutil: %s", proc.pid, e)
+     try:
+         parent = psutil.Process(proc.pid)
+         # Get all children of the process, recursively.
