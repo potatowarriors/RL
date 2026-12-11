@@ -948,6 +948,62 @@ CPU 대조 (`--selftest` · 선례 데이터 전체 경로): 양성 — s4 step 
 - W&B: `teacher_swe_e2e_s8` 의 step 76 · 77 에 KL 0.001853 · 0.001825 (복사한 1 ~ 75 뒤에 이어짐).
 - **결정 99 의 판정: 교체한 보드 두 장은 롤아웃 부하 (전력 p95 약 450 W) 에서 정상이다.** 학습 부하 (sub1 의 p95 약 540 W) 는 이번 배치에서 main1 에 걸리지 않았다 — 미측정. 같은 슬롯 (19 · 9B) 은 sub1 에서도 가장 뜨겁다 (슬롯 위치의 영향).
 - 도구의 흠 (판정과 무관): `watch_s8.sh` 가 `stall_seen` 이 없을 때 바퀴마다 stderr 에 `No such file` 한 줄을 낸다 (값은 0 으로 읽혀 동작은 맞다). 코드는 그대로 두고 감시를 걸 때 그 줄만 걸러낸다.
+### MX1 — 미학습 풀 혼합 teacher 스모크 (2026-12-11 정의, `RL_PLAN.md` 결정 105 · 108, `tools/mixed_smoke.py`)
+
+**무엇을 지키나.** 실제 레시피 `teacher_mixed_alpha.yaml` 이 학습 경로 (학습용 Gym venv · NeMo-RL 엔진 · 동적 샘플링 · 행별 생성 상한) 에서 agent 다섯 · 풀 일곱을 1b 측정 (`RL_DATA.md` §8.6) 과 같은 보상으로 돌리는가. 운영 규모의 정합 · 속도 · 호스트 메모리는 본 런의 첫 step 들로 판정한다 — 이 스모크는 코드 경로와 배선을 본다.
+
+**실행** (2 노드 16 장, 저장 끔, W&B 오프라인 표 — JG1 과 같은 방식). 기동 전: `tools/sandbox/run_sandbox.sh` 의 sandbox 가 main1:6000 에 떠 있고 `sandbox_controls.py` PASS · `compat_consistency_all.sh` 두 노드 4 PASS. **tag 는 매번 새로 준다** (같은 tag 는 이전 실행의 기록이 섞여 P1a · P1c 가 FAIL 한다).
+
+```bash
+RECIPE=examples/configs/alpha/teacher_mixed_alpha.yaml DATA=<teacher_blends>/teacher_mixed_smoke_v1.jsonl VAL=<teacher_blends>/teacher_mixed_smoke_v1_val.jsonl \
+EXTRA_ENV="WANDB_MODE=offline" WANDB=1 examples/configs/alpha/runs/launch.sh teacher_mixed <새 tag> \
+  policy.model_name=<repo>/results/alpha/mopd1/hf/hf_step_00120 grpo.num_prompts_per_step=24 grpo.max_num_steps=5 grpo.max_num_epochs=50 \
+  grpo.async_grpo.rollout_overprovision=64 checkpointing.enabled=false logger.wandb.metric_allowlist=null ++logger.wandb.log_nemo_gym_full_result_tables=true
+python examples/configs/alpha/tools/mixed_smoke.py analyze --run results/alpha/teacher_mixed/<새 tag> --ref <teacher_blends>/teacher_mixed_smoke_v1.jsonl.ref.json   # 0 PASS · 1 FAIL · 3 판정 불가
+```
+
+- **스모크 블렌드** `teacher_mixed_smoke_v1.jsonl` 368 행 (`mixed_smoke.py build`, 학습 블렌드에서 풀별 1.8 × N_MIN 행): so_v4 150 · calendar 45 · ipi 40 · ipi_hf 40 · pymath 33 · pymath_v2 33 · terminal 27. 검증 28 행 (풀마다 4). 24 × 16 × **5 step**, 배치 88 그룹 (24 + 초과 할당 64 — 이 구성의 유지율 어림 0.28 ~ 0.30). warmup 3 step 뒤의 lr 3e-6 step 을 둘 본다. 5 step 은 target 0 ~ 5 의 배치 (88 × 6 그룹) 를 띄워 같은 행이 다시 나온다 — 검정력 · 보상 판정 (P3 · P4) 은 **행마다 띄운 순서 (`task_index`) 의 첫 기록만** 쓴다 (범위 계산이 행을 독립으로 뽑는다고 보기 때문이다. 끝난 순서로 고르면 생성이 짧은 쪽이 남는다).
+- **검정력**: 배선이 멀쩡한데 신호가 0 으로 보일 확률 Π(1 − P_LO)^n 이 agent 마다 0.1% 이하 (P_LO 는 1b 의 95% 구간 하한, 유도는 `mixed_smoke.py` 머리말) · terminal 15 그룹 이상. 풀마다 채우는 수 N_MIN 은 so_v4 83 · calendar 25 · ipi 22 · ipi_hf 22 · pymath 18 · pymath_v2 18 · terminal 15 이고 스모크 블렌드 크기를 정하는 데만 쓴다. 런이 끝날 때 생성 중이던 그룹은 기록되지 않는다 — 끝난 그룹이 모자라 이것만 못 미치면 FAIL 이 아니라 **판정 불가** (종료 코드 3, 통과로 치지 않고 보고한다).
+- **기준선** `…smoke_v1.jsonl.ref.json`: 1b 롤아웃의 행별 보상 8 개 (256 행). 학습의 그룹 보상은 벌점 뒤 · 길이 감점 전 값이라 글로 판정되는 벌점 (`penalty_like`) 이 걸린 양의 보상을 0 으로 둔다 (IPI 평균 0.963 → 0.918 · 0.948 → 0.914, 그 밖은 그대로). 측정과 학습의 모델 · 샘플링 (temperature 1.0 · top_p 1.0) · 생성 상한 · Gym 설정은 같다.
+
+| # | 기준 | 원자료 | 출처 |
+|---|---|---|---|
+| P1a · b | `runs.log` 의 이 tag rc 줄이 하나이고 0 · step 1 ~ 5 가 모두 돎 | `runs.log` · 드라이버 로그 | JG1 P1 |
+| P1c | 이 실행만의 기록 — `runs.log` 에 기동 줄이 있고 · `exp_*` 디렉토리 하나 · 기동 줄 시각 이전의 그룹 기록 0 · 그룹 기록이 있음 | `runs.log` · 런 디렉토리 · 그룹 기록 | 독립 검토 1 차 (이전 실행이 섞여 PASS) · 2 차 (시각을 판정기가 직접 읽는다) |
+| P1d | 배치를 다시 돌리거나 잃은 흔적 0 줄 — `did not complete prompt groups` · `batch worker FAILED` · `Error processing batch` · `Error in trajectory collection` · `rollout group log write failed` | 드라이버 로그 | KNOWN_ISSUES 11-27 · 수집기 코드. 과거 드라이버 로그 92 개 중 재시도 문구는 결함이 있던 런 둘에만 있다 |
+| P1e | 그룹 기록의 꼴 — 풀 · agent 짝이 맞고 롤아웃 16 개 (어긋난 기록 0) | 그룹 기록 | 독립 검토 2 차 (배선 결함이 판정 불가로 분류됨) |
+| P2a · b | step 마다 gen KL < 0.002 (NaN · 결측이면 FAIL) · logprob 필터로 빠진 시퀀스 ≤ 1% | TensorBoard | JG1 P2. 0.001 로 옮길지는 미결 — 값은 그대로 보고 |
+| P2c | step 1 ~ 5 의 lr 이 레시피 warmup 그대로 (1e-7 · 1.067e-6 · 2.033e-6 · 3e-6 · 3e-6, ±1%) | TensorBoard | 레시피. 같은 warmup 을 쓴 `mopd1/s3` · `teacher_swe_e2e/s8` 의 실측과 같은 값 · warmup 이 다른 `jg1` 은 FAIL |
+| P3 | 위 검정력 (서로 다른 행의 수로 센다) | 그룹 기록 | 위 유도 |
+| P4a | so_v4 · calendar · ns_tools (pymath 둘) 통과 롤아웃 ≥ 1 · ipi (둘) 전부 통과가 아닌 그룹 ≥ 1 이고 통과 ≥ 1 · terminal 통과 · 실패 모두 있음 | 그룹 기록 | P3 과 같은 0.1% |
+| P4b | 측정 풀 여섯의 평균 보상이 기준선 범위 안 (기준선 행을 다시 뽑고 n 그룹 × 16 을 뽑은 평균의 양쪽 0.05%) | 그룹 기록 · 기준선 | 1b. 범위 (N_MIN → 스모크 행 수): calendar 0.012 ~ 0.422 → 0.040 ~ 0.358 · so_v4 0.001 ~ 0.086 → 0.004 ~ 0.076 · ipi 0.753 ~ 1 → 0.792 ~ 0.988 · ipi_hf 0.747 ~ 1 → 0.784 ~ 0.988 · pymath 0 ~ 0.337 → 0.009 ~ 0.277 · pymath_v2 0 ~ 0.264 → 0 ~ 0.210 |
+| P4c | 측정 풀 여섯의 "16 개 전부 실패" 그룹 비율 ≤ 기준선 상한 (같은 재표집의 0.05%) | 그룹 기록 · 기준선 | 독립 검토 1 차 — 통째로 실패한 그룹은 버려져 표에 없다. 상한이 1 보다 뚜렷이 작은 풀은 IPI 뿐이다 (0.14 → 0.08) |
+| P5a · b | agent 다섯의 표가 있음 (각 ≥ 16 행) · 실패 대체 행 (`_ng_failure_class`) 0 · 보상 없는 행 0 | 오프라인 표 | JG1 |
+| P5c | ns_tools: 도구 출력이 있고 · **sandbox 장애 출력 0** (`Client timed out` · `Error connecting to sandbox` · `Error executing code`) · dict 오류 꼴 (`{"error": …}`, `Unknown tool:` 제외) 0 · 채점 위임 기록 있음 · judge 0 | 오프라인 표 | 독립 검토 2 차 — sandbox 장애는 클라이언트가 예외를 삼키고 문자열 출력으로 돌려준다. 1b 의 도구 출력 13,661 건 중 0 건 |
+| P5d | terminus 실효 문턱 0.7 — 점수 있는 행 모두에서 "통과 ⇔ 유사도 ≥ 0.7" 이고 유사도 0.7 ~ 0.9 인 행이 하나 이상 (0.9 와 가르는 근거) · judge 기록 없음 | 오프라인 표 | 레시피. 응답의 `threshold` 는 요청 행의 값을 되돌려 줄 뿐이라 (None) 쓰지 않는다. 실제 표 대조: 문턱이 다른 런 `teacher_terminal_pivot_judge/s1` 은 3,072 행 중 170 행이 어긋나 FAIL |
+| P5e · f | `max_steps` 1 agent (calendar · terminus) 가 모델을 한 번만 부름 · 요청의 생성 상한 = IPI 4,096 · terminus 8,192 · 그 밖 32,768 | 오프라인 표 | KNOWN_ISSUES 11-14 · 레시피 |
+| P5g | Gym 서버 로그에 sandbox 통신 오류 (`Sandbox communication error` · `Unexpected error during stateful_python_code_exec`) · 도구 실행 예외 (`Error executing tool` · `Request timeout executing tool`) 0 줄 · 로그가 있음 | `<run>/nemo_gym/*.log` | 독립 검토 2 차 — 버린 그룹의 sandbox 장애도 서버 로그에는 남는다 (WARNING 이상이 남는다: 1b 로그에 같은 모듈의 WARNING 437 줄). 1b 와 과거 ns_tools 런 둘에서 네 문구 0 줄 |
+| P6 | 버림 표지가 보상과 맞음 (남긴 그룹은 보상이 갈리고 생성 합 ≤ 49,152 · `all_*` 는 보상이 모두 같음 · `overlong` 은 생성 합 > 49,152) · 생성 토큰이 상한 안 (terminal 8,192 · calendar · so_v4 32,768 · IPI 5 × 4,096) — 다시 나온 행의 기록까지 전부 | 그룹 기록 | 수집기 코드 · 레시피 |
+
+- **판정**: 전부 통과 PASS · P3 만 못 미치면 판정 불가 · 그 밖은 FAIL. FAIL · 판정 불가는 다시 띄우지 않고 보고한다. P5c · P5g 가 `Client timed out` · `Sandbox communication error` 로 FAIL 하면 sandbox 로그로 연결 실패인지 과부하인지부터 가른다 — 이 규모의 sandbox 동시 처리 한도는 미측정이고 (워커 192, 1b 는 동시 96), 과부하여도 본 런은 부하가 더 크므로 FAIL 이 맞다.
+- **기록만 하는 것**: 모델 코드의 실행 시간 초과 (`Execution timed out after`, 1b 는 도구 출력의 2.1%) · 세션 복원 실패 (`Sandbox state restoration failed`, 1b 3.2%) · 벌점 · 잘림 지표. Gym 의 `tool_timeout_count` · `tool_request_timeout_count` 는 이 도구 경로에서 늘 0 이라 쓰지 않는다.
+- **음성 대조** `mixed_smoke.py selftest <빈 디렉토리>`: 건강한 합성 입력 셋 (기본 · 같은 행이 다시 나오고 그쪽이 먼저 끝남 · 모델 코드의 실행 시간 초과) PASS + 결함 47 가지가 각각 기대한 기준에서만 FAIL (끝난 그룹 부족은 판정 불가) — **50/50** (2026-12-11). 합성 표는 실제처럼 `threshold` 가 None 이고 sandbox 장애는 문자열 출력이다. TensorBoard 읽기는 자체 시험이 타지 않는다 (`--tb-json`) — 실제 런 `teacher_general/jg1` 에 판정기를 통째로 대어 기동 줄 시각 · 그룹 기록 322 개 · KL · lr · Gym 로그 30 개를 읽는 것을 확인했다 (풀이 달라 판정은 FAIL 이 정상).
+- **이 스모크가 보지 못하는 것**:
+  ① 운영 배치 (128 × 16, 배치 하나 448 그룹 · 7,168 롤아웃) 의 sandbox 부하 · 호스트 메모리 · step 주기 · 보충 생성 규모 · 긴 생성 (pymath) 이 나이 제한에 걸려 버려지는 몫 — 본 런 첫 step 들. 스모크의 동시 pymath 롤아웃은 수백 개다 (1b 는 96).
+  ② 체크포인트 저장 · 재개 경로 (스모크는 저장을 끈다) — 본 런 첫 저장.
+  ③ 표는 학습 배치에 든 그룹만 싣는다. 통째로 실패해 버려진 그룹은 P1d · P4c · P5g 로만 본다. P4c 의 상한은 calendar · so_v4 · pymath 에서 0.9 이상이라 그 풀의 "전부 실패 증가" 는 P4a · P5g 에 기댄다. pymath 롤아웃의 66% 는 도구를 부르지 않아 sandbox 장애가 보상에는 작게 나타난다 — P5c · P5g 가 맡는다.
+  ④ P4b 가 잡는 크기: calendar · so_v4 는 약 2 배 상승이나 약 80% 하락, IPI 는 약 0.12 하락부터. pymath 의 하락은 못 잡는다 (하한이 0 근처 — agent 단위 P4a 가 지킨다).
+  ⑤ ipi 와 ipi_hf 의 표 구분 (agent 가 같다) · terminal 의 측정 기준선 (프로파일은 선별에 써서 평균이 치우친다).
+  ⑥ 토큰 id 로 판정하는 벌점 둘 (think 태그 · 금지 토큰) 은 기준선에 근사로만 들어 있다. IPI 가 범위 아래로 벗어나면 판정기가 함께 찍는 벌점 · 잘림 지표로 원인을 가른다.
+  ⑦ 끝난 그룹 쪽으로의 치우침 — 마지막 배치에서는 생성이 긴 pymath 그룹이 덜 기록된다.
+  ⑧ `max_steps: 1` 누락은 think 를 닫지 않은 롤아웃이 있을 때만 P5e 에 드러난다 (설정 자체는 레시피 검사기가 본다).
+  ⑨ gen KL 0.002 는 도구 사용 런에서 여유가 작다 (`j1c` step 1 0.00198 · `swe_e2e/s8` 최대 0.00195 · `teacher_tool/main` 최대 0.00151, 스모크 step 은 384 시퀀스) — 멀쩡한데 한 step 이 넘을 수 있다. 넘으면 FAIL 로 보고하고 직전 R1 값과 함께 본다.
+  ⑩ 학습 효과.
+- **독립 검토** (Opus 5.5 · xhigh · 읽기 전용, 2026-12-11):
+  1 차 **보완 필요**. ① P5d 가 응답의 `threshold` (요청 행의 값 = None) 를 0.7 로 기대해 멀쩡한 런도 늘 FAIL · 문턱이 0.9 로 잘못 걸려도 못 가림 → 유사도와 통과 표지로 실효 문턱을 본다. ② 같은 tag 재기동이면 이전 실행의 표 · 그룹 기록이 섞여 PASS → P1c · 최신 `exp_*` 만 읽음. ③ 배치 재시도를 기록만 함 → P1d. ④ 통째로 실패한 그룹은 표에 없음 → P4c · P5g. ⑤ P3 이 "띄운 그룹이 다 끝난다" 를 가정 → 5 step · agent 단위 · 판정 불가 분리. ⑥ P2c 가 step 1 만 봄 → step 전부. 문제없다고 확인한 것: 그룹 기록 · TensorBoard · 표의 키와 경로, 기준선 재계산 일치 (여섯 풀), N_MIN 산술, P4b 범위 재계산과 거짓 FAIL 률 (풀당 0.04% 이하).
+  2 차 **보완 필요**. ① sandbox 장애 · 과부하가 P5c · P5g 를 통과 — 판정기가 찾던 꼴 (`{"error": …}` 출력 · `Error executing tool` 로그) 은 `DirectPythonTool` 경로에서 나오지 않는다 (실제 꼴로 만든 합성 입력이 PASS) → 출력 문자열 · 서버 로그 문구를 실제 꼴로 바꿈. ② 배치를 잃어도 재시도 문구가 없으면 PASS → P1d 에 네 문구 추가. ③ 그룹 기록의 꼴 결함이 판정 불가로 분류 → P1e 로 분리. ④ 5 step 에서 같은 행이 다시 나와 P4b · P4c 거짓 FAIL 0.4 ~ 1% → 첫 기록만 판정. ⑤ `--since` 를 사람이 넣음 → `runs.log` 에서 읽음. 바르다고 확인한 것: 새 P5d (채점 코드의 모든 분기 · 0.7 ~ 0.9 구간 행이 없을 확률 약 0) · P1a · P1c (새 tag 정상 실행의 거짓 FAIL 경로 없음 · 검증 롤아웃은 그룹 기록에 안 실림) · 5 step 의 판정 불가 확률 약 0.
+  3 차 **신뢰 가능** (기준선 실행 가능). 2 차 지적 여섯 건이 반영됐고 새 거짓 PASS · 거짓 FAIL 경로는 없다 — 2 차에서 PASS 로 새던 사례 일곱을 실제 꼴로 다시 넣어 각각 P5c · P5g · P1d · P1e · P1c 에서 FAIL 하는 것을 검토자가 직접 실행해 확인. sandbox 장애 문구를 내는 코드는 학습용 venv 전수로 세 곳뿐이고 정상 분기 (코드 실행 시간 초과 · 세션 재생성) 는 다른 문구를 낸다. 두 노드의 시간대 (KST) · 시계 차이 (1 초 미만) 로 P1c 가 거짓 FAIL 할 경로 없음. 남은 LOW 둘 — 첫 기록을 끝난 순서로 고름 → 띄운 순서로 바꿈 · sandbox 문구 FAIL 은 용량 문제일 수도 있음 → "판정" 줄에 적음 (둘 다 반영, 반영 뒤 selftest 50/50).
+
 ## 커널·데이터 (K·D)
 
 | # | 게이트 | 도구 | 기준 | 결과 |
