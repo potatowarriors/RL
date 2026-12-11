@@ -1,0 +1,114 @@
+# teacher_mixed_alpha.yaml — 미학습 풀 혼합 teacher (RL_PLAN.md 결정 105 · 108, 사용자 결정 2026-12-10 · 12-11).
+#
+# MOPD1 학생 (hf_step_00120) 에서 시작해, 한 번도 학습하지 않은 풀을 한 런에 섞어 학습한다. 결과는 MOPD2 의 teacher 로 쓴다.
+#   - 데이터: teacher_mixed_v1.jsonl 23,890 행 — calendar 9,659 · 구조화 출력 v4 8,655 · python 도구 수학 3,565 (공개 블렌드 몫 1,545 + Math-v2 몫 2,020) ·
+#     IPI 1,208 (공개 블렌드 몫 848 + HF 전용 360) · terminal 피벗 803 (결정 105 — 몫 상한과 선별은 tools/build_mixed_blend.py 머리말).
+#     검증 teacher_mixed_v1_val.jsonl 448 행 (풀마다 떼어 학습에서 뺐다). terminal 을 뺀 변형은 teacher_mixed_noterm_v1.jsonl (23,087 · 검증 384).
+#     ARC 두 방식 · Lean · judge 가 필요한 풀 (CFBench · SysBench) · 검색은 이 런에 없다 (결정 104 · 105 · 108).
+#   - 필터: 통과율로 미리 거르지 않는다. DAPO 동적 샘플링 (drop_zero_std_groups) 이 전부 통과 · 전부 실패 그룹을 버퍼 전에 버린다.
+#     1b 실측 (RL_DATA.md §8.6) 에서 옮긴 그룹 16 유지율 어림: calendar 0.36 · 구조화 출력 v4 0.15 · IPI 0.24 / 0.28 · python 도구 수학 0.37 / 0.21 → 블렌드 0.28.
+#     초과 할당은 코드 주석의 식 N / 유지율 − N = 128 / 0.28 − 128 ≈ 320. 첫 배치는 448 그룹 (7,168 롤아웃) 이 한꺼번에 뜬다.
+#   - 규모: 128 × 16, 두 바퀴. 한 바퀴 ≈ 23,890 × 0.28 / 128 ≈ 53 step → max_num_steps 106 (유지율이 어림과 다르면 바퀴 수가 달라진다 —
+#     rollout_groups.jsonl 의 소비 그룹 수로 확인한다). 데이터로더는 순환한다 (CyclingDataLoader). max_num_epochs 1 의 클램프는 186 step 이라 걸리지 않는다.
+#   - lr 3e-6 (도구 teacher · MOPD1 과 같다, Ultra teacher 2.5e-6 ~ 3e-6). warmup 3 step (결정 56 · 94 — Muon 은 갱신 크기를 정규화한다).
+#   - 생성 상한 32,768 (1b 측정과 같다). IPI 행은 4,096 · terminal 행은 8,192 를 행에 적어 뒀다 — 학습은 min(행의 값, 이 상한) 을 쓴다.
+#     python 도구 수학은 한 롤아웃이 모델을 여러 번 부른다 (1b 실측 생성 합 p50 15K · 최대 48K) → drop_groups_over_gen_tokens 49,152 (호스트 메모리 가드, 3 단계와 같은 값).
+#   - 채점: 전부 코드 채점 (judge 없음 → 롤아웃 노드 8 장을 모두 정책에 쓴다). python 도구 수학은 코드 sandbox 가 떠 있어야 한다
+#     (tools/sandbox/run_sandbox.sh start → main1:6000, 기동 전 sandbox_controls.py PASS). terminal 은 문자열 유사도 0.7 (결정 62).
+#   - 호스트 메모리 (KNOWN_ISSUES 10-20): 배치 객체 = 2,048 행 × 가장 긴 행 × 416 B. 가장 긴 행은 python 도구 수학 (생성 ≤ 49,152 + 프롬프트 · 도구 출력) 약 56K
+#     → 약 48 GB (128 × 48K 로 돈 3 단계 `s4` 는 42 GB). 256 으로 올리지 않는다.
+#
+# 실행 전 검사 (CPU):  python examples/configs/alpha/tools/check_alpha_recipe.py examples/configs/alpha/teacher_mixed_alpha.yaml \
+#                        data.train.data_path=<teacher_mixed_v1.jsonl> data.validation.data_path=<teacher_mixed_v1_val.jsonl>
+# 실행: RECIPE=examples/configs/alpha/teacher_mixed_alpha.yaml DATA=<teacher_mixed_v1.jsonl> VAL=<teacher_mixed_v1_val.jsonl> \
+#         examples/configs/alpha/runs/launch.sh teacher_mixed <tag> \
+#         policy.model_name=/home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/mopd1/hf/hf_step_00120
+defaults: student_rlvr1_alpha.yaml
+
+checkpointing:
+  checkpoint_dir: "results/alpha_teacher_mixed"
+  save_period: 5                        # 1 개 약 155 GB, 최근 2 개 (부모 keep_top_k)
+
+grpo:
+  num_prompts_per_step: 128             # 결정 108. 256 은 호스트 메모리 (위 머리말)
+  max_num_steps: 106                    # 두 바퀴 어림 (위 머리말). terminal 을 뺀 블렌드는 94
+  max_num_epochs: 1                     # 클램프 186 step (23,890 // 128) — 걸리지 않는다
+  val_period: 10
+  val_at_start: true
+  val_at_end: true
+  async_grpo:
+    max_trajectory_age_steps: 1         # 3 단계와 같다 — 낡은 샘플을 줄이고 버퍼를 절반으로
+    rollout_overprovision: 320          # 128 / 0.28 − 128 (위 머리말). 부족분은 유지율 기준 보충 생성이 메운다 (a3b6a3380)
+    drop_zero_std_groups: true          # DAPO 동적 샘플링 (결정 108)
+    rollout_group_log: ${logger.log_dir}/rollout_groups.jsonl
+    drop_groups_over_gen_tokens: 49152  # 생성 합이 이보다 긴 샘플이 든 그룹은 버린다 (호스트 메모리 가드)
+
+policy:
+  generation:
+    max_new_tokens: 32768               # 1b 측정과 같은 턴당 상한
+  megatron_cfg:
+    optimizer:
+      lr: 3.0e-6                        # 결정 108
+      min_lr: 3.0e-6
+    scheduler:
+      lr_warmup_iters: 3                # 부모는 10 step
+      lr_warmup_init: 1.0e-7
+
+env:
+  _override_: true
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: true
+  nemo_gym:
+    nemo_gym_log_dir: "logs/nemo_gym"
+    skip_venv_if_present: true
+    port_range_low: 5000
+    port_range_high: 5999
+    effort_levels:                      # 부모와 같다 (이 블렌드에는 마커 행이 없다)
+      low_string: "{reasoning effort: efficient}"
+      low_weight: 0.1
+      low_penalty: 1
+      low_ub: 15000
+    invalid_tool_call_patterns: ["<tool_call>", "</tool_call>", "<function_call>", "</function_call>"]
+    thinking_tags: ["<think>", "</think>"]
+    config_paths:
+      - responses_api_models/alpha_vllm_model/configs/alpha_vllm_model_for_training.yaml
+      - resources_servers/calendar/configs/calendar.yaml
+      - resources_servers/structured_outputs/configs/structured_outputs_v4.yaml
+      - resources_servers/indirect_prompt_injection/configs/indirect_prompt_injection.yaml   # agent max_steps 5 (설정 그대로)
+      - resources_servers/ns_tools/configs/ns_tools.yaml                                     # agent max_steps 50 (설정 그대로)
+      - resources_servers/math_with_judge/configs/math_with_judge.yaml                       # ns_tools 의 채점 위임 대상 — math-verify 만
+      - resources_servers/terminus_judge/configs/terminus_judge_string_only.yaml
+    policy_model:
+      responses_api_models:
+        alpha_vllm_model:
+          num_workers: 8
+          num_groups_nemo_rl: ${add:${grpo.async_grpo.max_trajectory_age_steps}, 1}
+          chat_template_kwargs: null
+    policy_model_reasoning_off:
+      _copy: policy_model
+      responses_api_models:
+        alpha_vllm_model:
+          num_workers: 2
+          num_groups_nemo_rl: ${add:${grpo.async_grpo.max_trajectory_age_steps}, 1}
+          chat_template_kwargs:
+            enable_thinking: false
+    math_with_judge:
+      resources_servers:
+        math_with_judge:
+          should_use_judge: false       # judge 없이 채점 (결정 104)
+    ns_tools:
+      resources_servers:
+        ns_tools:
+          sandbox_host: main1           # 학습 세션의 코드 sandbox (RL_DATA.md §8.4)
+          sandbox_port: "6000"          # NSToolsConfig.sandbox_port 는 str — 정수면 ns_tools 가 기동에서 죽는다 (KNOWN_ISSUES 10-10)
+    terminus_judge_string_only_resources_server:
+      resources_servers:
+        terminus_judge:
+          string_similarity_threshold: 0.7   # 결정 62 — Gym 설정 파일의 0.9 를 덮어쓴다 (블렌드의 선별 기준과 같은 값)
+    # simple_agent 는 메시지 없는 응답 (닫지 않은 <think>) 에 상한 없이 모델을 다시 부른다 (KNOWN_ISSUES 11-14) — 설정에 상한이 없는 agent 에 건다
+    calendar_simple_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+    terminus_judge_string_only_simple_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+
+logger:
+  wandb:
+    project: alpha-rl
