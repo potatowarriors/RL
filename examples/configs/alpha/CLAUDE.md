@@ -68,6 +68,7 @@ python examples/configs/alpha/tools/analyze_rollout_logprob_gap.py <dir>/exp_*/t
 
 | 날짜 | 증상 | 원인 → 대응 |
 |---|---|---|
+| 12-11 | 게이트 도구 (M1) 가 결과를 다 찍은 뒤 종료 중 SIGSEGV 로 rc 139 — `Caught signal 11 … address not mapped` 한 줄뿐, backtrace · 코어 없음 | 인터프리터 종료 과정의 네이티브 충돌 (12-07 M2ref 와 같은 계열, 단독 GPU 프로세스 34 회 중 2 회, 원인 미확정). 결과는 유효하지만 규칙 (rc 0) 대로 FAIL 이다 → 판정은 **바꾸지 않은 명령의 재실행 1 회** 로 얻고, 진단 실행은 따로 둔다. `gdb -batch` 는 SIGSEGV 에도 rc 0 을 낸다 — rc 판정에 쓰지 않는다 (`docs/KNOWN_ISSUES.md` 12-11) |
 | 12-10 | 세션 안 코드 sandbox 의 Lean 컴파일이 채점 한도 30 초를 넘는데 대조 시험은 통과 | SIF 를 바로 띄우면 FUSE 두 겹으로 초당 1.2 건에서 막힌다 → `tools/sandbox/run_sandbox.sh` 가 로컬 디스크에 풀어 띄운다. 대조는 "끝났는가" 가 아니라 "한도 안에 끝난 건수" 로 판정한다 (`sandbox_controls.py`). Lean 롤아웃의 동시 수는 48 이하 — 64 는 한도 초과 (`docs/KNOWN_ISSUES.md` 12-10 · `docs/RL_DATA.md` §8.4) |
 | 12-10 | bindproc Apptainer 안에서 Lean 이 `failed to locate application` · 이 노드의 `ss … \| grep` 포트 확인은 늘 "비어 있음" | Lean 은 `/proc/<자기 pid>/exe` 로 자기 위치를 찾는데 바깥 `/proc` 에는 namespace 안 pid 가 없다 → 이미지의 `libprocself.so` preload 가 `/proc/self` 로 돌린다. `ss` 는 없다 → `/dev/tcp` 로 직접 붙어 본다 (`docs/KNOWN_ISSUES.md` 12-10) |
 | 12-10 | Gym `proof_refinement_agent` (Lean) 의 교정 턴은 생성 상한 없이 간다 · HF `Indirect-Prompt-Injection-v1` 은 Gym 0.6.0 이 못 읽는다 · ARC transductive 는 프롬프트 예시처럼 숫자를 붙여 쓴 정답을 0 점 처리 | upstream · 공개 데이터의 성질이다. 교정 턴은 문맥 한도까지 생성한다 (학습 엔진도 자르지 않는다) → 상한이 필요하면 Lean 전용 모델 서버 인스턴스의 `sampling_overrides` (`runs/alpha_vllm_model_p0_leancap.yaml`). IPI 정규화 세 가지 · ARC 재채점은 `docs/RL_DATA.md` §8.4 "0 단계 실측" |
