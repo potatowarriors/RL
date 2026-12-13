@@ -353,6 +353,9 @@ def main():
     ap.add_argument("--rollouts", nargs="*", default=[])
     ap.add_argument("--texts", nargs="*", default=[])
     ARGS = ap.parse_args()
+    if ARGS.mode == "all" and not ARGS.rollouts:
+        # 전수 · 무작위 · 모양 단계는 구간만 비교한다 — 잘라내기 · 채점까지 보는 것은 실제 답 단계뿐이다 (2026-12-13 독립 검토 B-1)
+        ap.error("all 모드는 --rollouts 가 필요하다 (구간 뒤의 추출 · 채점은 실제 답 단계만 본다)")
     _init(ARGS.old, ARGS.new)
     print("python", sys.version.split()[0], "| old sha256", hashlib.sha256(open(ARGS.old, "rb").read()).hexdigest(), "| new sha256", hashlib.sha256(open(ARGS.new, "rb").read()).hexdigest())
     assert "re.search(pattern" in open(ARGS.old).read(), "--old 가 원래 구현이 아니다"
