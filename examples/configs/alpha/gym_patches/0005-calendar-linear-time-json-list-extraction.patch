@@ -1,0 +1,100 @@
+From: alpha_v2 RL (NeMo-RL fork examples/configs/alpha)
+Date: 2026-12-13
+Subject: [PATCH] calendar: extract the JSON list in linear time (same result as the regex)
+
+extract_json_list ran a backtracking regex in which a brace can be consumed either as a single
+character or as the start of `\{[^}]*\}`. On an answer whose list does not reach its "]" the matcher
+takes exponential time in the number of objects (about 2.2x per object). The call is synchronous
+inside `async def verify`, the resources server is a single process, and neither Gym nor the trainer
+puts a deadline on the request, so one such answer stopped the calendar server and, through the
+collector's target reservation, the whole run (teacher_mixed/s1, 2026-12-12 20:36).
+
+Replace the search with a single backward pass that returns the same span the regex returns
+(leftmost start, first match in backtracking order). Grading is unchanged.
+Checked by examples/configs/alpha/tools/calendar_extract_difftest.py.
+
+Not an upstream commit (upstream main 180978fde still has the regex).
+---
+diff --git a/resources_servers/calendar/utils.py b/resources_servers/calendar/utils.py
+--- a/resources_servers/calendar/utils.py
++++ b/resources_servers/calendar/utils.py
+@@ -66,14 +66,73 @@
+         raise ValueError(f"Invalid time format: {format}")
+ 
+ 
++_JSON_LIST_SPECIAL = re.compile(r"[\[\]{}]")
++
++
++def _find_json_list_span(text: str):
++    r"""Return (start, end) of the substring the original pattern matches, or None, in linear time.
++
++    The original implementation ran
++        re.search(r"\[(?:[^\[\]]|\{[^}]*\})*\{(?:[^\[\]]|\{[^}]*\})*\}(?:[^\[\]]|\{[^}]*\})*\]", text, re.DOTALL)
++    A brace can be consumed either as a single character ([^\[\]]) or as the start of \{[^}]*\}, so on a list
++    that does not reach its "]" the backtracking matcher takes exponential time in the number of objects, and the
++    call blocks the server event loop.
++
++    This computes the same answer (leftmost start, first match in the matcher's backtracking order) with one
++    backward pass. Write the pattern as  "[" (A|B)* "{" (A|B)* "}" (A|B)* "]"  with A = [^\[\]] and
++    B = "{" up to the first following "}". Whether and where a match ends from a given loop at a given offset
++    does not depend on how the matcher got there, so each (loop, offset) is solved once. Only brackets and braces
++    matter: every other character is consumed by A in all three loops.
++    """
++    toks = [(m.start(), m.group()) for m in _JSON_LIST_SPECIAL.finditer(text)]
++    n = len(toks)
++    fail = -1
++    # head/body/tail[k]: end offset of the first match found when the 1st/2nd/3rd (A|B)* loop stands at token k.
++    head = [fail] * (n + 1)
++    body = [fail] * (n + 1)
++    tail = [fail] * (n + 1)
++    next_close = n  # token index of the first "}" after token k (n = none)
++    for k in range(n - 1, -1, -1):
++        pos, ch = toks[k]
++        if ch == "{":
++            # Each loop tries A (one character), then B (jump past the first following "}"), then leaves the loop.
++            t = tail[k + 1]
++            b = body[k + 1]
++            h = head[k + 1]
++            if next_close < n:
++                if t == fail:
++                    t = tail[next_close + 1]
++                if b == fail:
++                    b = body[next_close + 1]
++                if h == fail:
++                    h = head[next_close + 1]
++            if h == fail:
++                h = body[k + 1]  # leave the first loop: this "{" is the literal one
++            tail[k] = t
++            body[k] = b
++            head[k] = h
++        elif ch == "}":
++            tail[k] = tail[k + 1]
++            b = body[k + 1]
++            if b == fail:
++                b = tail[k + 1]  # leave the second loop: this "}" is the literal one
++            body[k] = b
++            head[k] = head[k + 1]
++            next_close = k
++        elif ch == "]":
++            tail[k] = pos  # leave the third loop: this "]" ends the match
++        # "[" cannot be consumed outside B: all three stay fail.
++    for k in range(n):
++        if toks[k][1] == "[" and head[k + 1] != fail:
++            return toks[k][0], head[k + 1] + 1
++    return None
++
++
+ def extract_json_list(text: str) -> list:
+     """Extract the first JSON list containing objects from a string."""
+-    pattern = r"\[(?:[^\[\]]|\{[^}]*\})*\{(?:[^\[\]]|\{[^}]*\})*\}(?:[^\[\]]|\{[^}]*\})*\]"
+-
+-    # Try to find a match
+-    match = re.search(pattern, text, re.DOTALL)
+-    if match:
+-        json_str = match.group(0)
++    span = _find_json_list_span(text)
++    if span is not None:
++        json_str = text[span[0] : span[1]]
+         try:
+             return json.loads(json_str)
+         except json.JSONDecodeError:
