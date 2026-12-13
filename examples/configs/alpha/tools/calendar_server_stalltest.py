@@ -6,7 +6,7 @@
      이어서 생성 상한 크기 (객체 K_LARGE 개) 의 같은 꼴 요청을 하나 더 보낸다 (앞 요청이 돌아왔을 때만).
      responsive: 병리 요청 둘 다 2 초 안에 보상 0 으로 돌아오고, 모든 seed 요청이 1 초 안에 성공하고, 서버가 살아 있다.
      stalled   : 첫 병리 요청이 15 초 한도에 걸리고 (시간 초과 — 연결 거부 · 끊김이 아니다), 그 뒤에 보낸 seed 요청이 하나도 성공하지 못하고
-                 실패가 전부 시간 초과이고, 서버 프로세스가 살아 있고, 그 구간에 서버가 CPU 를 경과 시간의 0.8 배 이상 썼다 (2026-12-12 의 정지:
+                 실패가 전부 시간 초과이고, 서버 프로세스가 살아 있고, 그 구간에 서버 주 스레드가 CPU 를 경과 시간의 0.8 배 이상 썼다 (2026-12-12 의 정지:
                  주 스레드가 정규식에서 돈다). 서버가 죽거나 연결을 거부해서 요청이 실패한 것은 stalled 가 아니다 (2026-12-13 독립 검토 C-1).
      그 밖은 inconclusive 다 — 어느 기대와도 같지 않아 FAIL 이다.
 `--expect` 와 관측이 같아야 종료 0 이다. 고치기 전 소스로 `--expect stalled` (음성 대조), 고친 뒤 `--expect responsive` 를 돌린다.
@@ -38,13 +38,16 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 def kind(e):
     """실패의 종류 — urllib 이 감싼 예외 (URLError) 는 안의 원인으로 본다. 시간 초과는 연결 · 읽기 어느 쪽이든 TimeoutError 다."""
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTPError{e.code}"
     return type(getattr(e, "reason", e)).__name__
 
 
 def cpu_seconds(pid):
-    """프로세스 (모든 스레드) 가 쓴 CPU 시간 (utime + stime, 초). 읽지 못하면 None."""
+    """서버 주 스레드 (tid = pid — uvicorn 은 이벤트 루프를 주 스레드에서 돌린다) 가 쓴 CPU 시간 (utime + stime, 초). 읽지 못하면 None.
+    프로세스 전체로 재면 다른 스레드가 CPU 를 쓰는 동안 주 스레드가 CPU 없이 막힌 경우도 정지로 읽힌다 (2026-12-13 재검토)."""
     try:
-        with open(f"/proc/{pid}/stat") as f:
+        with open(f"/proc/{pid}/task/{pid}/stat") as f:
             rest = f.read().rsplit(")", 1)[1].split()
         return (int(rest[11]) + int(rest[12])) / CLK_TCK
     except (OSError, IndexError, ValueError):
