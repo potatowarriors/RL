@@ -1259,7 +1259,7 @@ INPUT=$NRL_ROOT/p0_measure/term_pivot/tc_probe_mixed/input_s2.jsonl B_CK=$PWD/re
 | teacher 변환 캐시 (`$NRL_ROOT/mcore_ckpt/model_<경로>`) 가 없거나 HF safetensors 보다 새것 | 캐시 키는 경로 문자열뿐이다. 학생 · self teacher · vLLM 이 같은 캐시를 읽어 셋이 함께 틀리면 KL 도 잡음 기준도 통과한다 (12-14: MOPD1 120 만 캐시 있음 12-11 20:14 > HF 11-11, 나머지 셋 없음 → 변환 3 회). **스모크와 본 런 사이에 `hf_s2/hf_step_00090` 을 같은 경로로 다시 반출하지 않는다.** 본 런 기동 전에 다시 본다 |
 | `results/alpha/mopd2/` 에 체크포인트가 없고 본 런은 `CKPT=…/mopd2/ckpt_<tag>` 를 명시 | 같은 `CKPT` 로 다시 띄우면 최신 step 에서 재개한다 (G7) |
 | 코드 sandbox 대조 (`tools/sandbox/sandbox_controls.py`) PASS — 기동 전과 **판정 직후** 두 번 | ns_tools 행의 도구 실행. 판정기의 ⑨ 는 workplace · IPI 만 판정하고 ns_tools 는 응답 종류를 세기만 한다. 런 도중 sandbox 가 죽은 것은 판정기가 못 본다 → 판정 직후의 대조가 맡는다 |
-| 판정 명령에는 판정할 시도의 덤프 디렉토리 하나만 준다 — 다시 띄울 때는 새 tag | 같은 tag 로 다시 띄우면 logger 가 `exp_002` 를 만들고 `launch.sh` 는 드라이버 로그를 덮어쓴다. `exp_*` 가 두 시도를 함께 집으면 기준 ⑳ 이 FAIL 로 막는다 |
+| 판정 명령에는 판정할 시도의 덤프 디렉토리 하나만 준다 — 다시 띄울 때는 새 tag | 같은 tag 로 다시 띄우면 logger 가 `exp_002` 를 만들고 `launch.sh` 는 드라이버 로그를 덮어쓴다. `exp_*` 가 두 시도를 함께 집으면 기준 ⑳ 이 FAIL 로 막는다. 디렉토리 하나만 줘도 드라이버 로그의 `Using log directory` 와 다르면 (앞 시도의 덤프) ⑳ 이 FAIL 이다 |
 | 본 런 명령에 `env.should_log_nemo_gym_responses=false` | 없으면 step 덤프가 없어 `--mode ms2` 판정을 못 한다 |
 | 본 런의 W&B: `++logger.wandb.step_offset=120` | 시작 가중치가 MOPD1 `s3` step 120 이다 (레시피 규약). `mopd1_s3` 이력은 W&B 에 없어 복사하지 못한다 (`teacher_mixed` 와 같은 처리). 12-14 18:00 W&B API 로 다시 확인: run id `820dcclo` · `mopd1_s3` 둘 다 없음 (`mopd1_s1` · `mopd1_s2` 만 있다) — 로컬 `s3.log` 의 "Syncing run" 줄은 기동 때의 기록이다 |
 
@@ -1280,6 +1280,7 @@ $NRL_ROOT/clean_run.sh /usr/bin/env RAY_ADDRESS=main1:6379 $NRL_ROOT/venv-driver
 $NRL_ROOT/clean_run.sh /usr/bin/env RAY_ADDRESS=main1:6379 $NRL_ROOT/venv-driver/bin/python -I examples/configs/alpha/runs/sample_gpu_layout.py \
   --out results/alpha/mopd2/<tag>_layout.jsonl --interval 5 </dev/null
 # 판정 (0 PASS · 1 FAIL · 2 증거 부족). --driver-ip = launch.sh 를 돌린 노드의 IP (세션마다 바뀐다 — `hostname -I`)
+#   출력에 `dump verdict:` 줄 (--log-only 는 `log-only verdict:`) 이 있어야 판정이 돈 것이다. 사용법 오류 · 인자 불일치는 rc 1 이고 그 줄이 없다.
 $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alpha/tools/judge_mopd2_smoke.py --mode ms1 \
   --routing <mopd_blends>/mopd2_smoke_v1.routing.yaml --driver-log results/alpha/mopd2/<tag>.log \
   --teacher-actors results/alpha/mopd2/<tag>_teacher_actors.json --driver-ip <IP> 'results/alpha/mopd2/<tag>/exp_*/train_data_step[1-3].jsonl' </dev/null
@@ -1299,22 +1300,22 @@ $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alph
 | ⑥ | 실제 슬롯이 잡음과 구분되는가 | 슬롯 평균 \|차이\| 의 부트스트랩 95% 하한 > self 슬롯 95% 상한 | MS2 "증거 부족" | 증거 부족 — 멈추지 않고 보고 |
 | ⑦ | 형식 | routing 에 없는 agent 0 · routing 슬롯이 전부 `--noise-slot` · `--real-slot` 에 있음 · sample_loss_mask 0 행 ≤ 1% | MS2 ④ | FAIL |
 | ⑧ | 턴 상한 | 행마다 생성 구간 수 ≤ 상한 — 기본 1 · ns_tools 50 · IPI 5 · workplace 6. 마스킹된 행도 센다 | 레시피 가드 · Gym 설정의 `max_steps` (함정 표 11-14) | FAIL |
-| ⑨ | 도구 실행 | workplace · IPI 각각 행 ≥ 8 · 도구 응답이 있는 행 ≥ 80% · 도구 응답 중 오류 ≤ 30% · HTTP 오류 본문 (`{"detail": …}`) ≤ 10% · JSON 이 아닌 본문 ≤ 10%. 오류는 본문을 JSON 으로 읽어 가른다 — `{"output": "Error executing tool…" \| "Unknown tool…"}` · `{"detail": …}` · `{"error": …}` · 감싸지 않은 문구 | 학생 (MOPD1 120) 실측 롤아웃 — 도구 응답이 있는 행 workplace 96.8% (2,180 행) · IPI 99.9% (2,048 행). 오류: workplace 4.84% (365/7,542 — 감싼 오류 359 · HTTP 6) · IPI 1.95% (101/5,172 — 98 · 3) · JSON 이 아닌 본문 0. 상한은 그 행을 n 개씩 20,000 번 재표집한 값에서 왔다: 전체 오류 99.9% 분위 0.17 (workplace 24 행) · 0.19 (IPI 16 행), 최대 0.31 (20,000 번 중 1 번) · HTTP 오류 최대 0.045. 12,714 응답을 토큰으로 만들었다 풀어 분류한 결과가 문자열 분류와 같다 (다른 건 0) | FAIL |
+| ⑨ | 도구 실행 | workplace · IPI 각각 행 ≥ 8 · 도구 응답이 있는 행 ≥ 80% · 도구 응답 중 오류 ≤ 30% · HTTP 오류 본문 (`{"detail": …}`) ≤ 10% · JSON 이 아닌 본문 ≤ 10% (이 종류도 오류에 든다) · 오류 + 도구가 값으로 돌려준 실패 ≤ 50%. 오류는 본문을 JSON 으로 읽어 가른다 — `{"output": "Error executing tool…" \| "Unknown tool…"}` · `{"detail": …}` · `{"error": …}` · 감싸지 않은 문구 | 학생 (MOPD1 120) 실측 롤아웃 — 도구 응답이 있는 행 workplace 96.8% (2,180 행) · IPI 99.9% (2,048 행). 오류: workplace 4.84% (365/7,542 — 감싼 오류 359 · HTTP 6) · IPI 1.95% (101/5,172 — 98 · 3) · JSON 이 아닌 본문 0. 상한은 그 행을 n 개씩 20,000 번 재표집한 값에서 왔다: 전체 오류 99.9% 분위 0.17 (workplace 24 행) · 0.19 (IPI 16 행), 최대 0.31 (20,000 번 중 1 번) · HTTP 오류 최대 0.045. 12,714 응답을 토큰으로 만들었다 풀어 분류한 결과가 문자열 분류와 같다 (다른 건 0). "값으로 돌려준 실패" 는 형식은 정상인데 내용이 실패인 본문이다 (`{"output":"{\"error\": \"Property … not found.\"}"}` · `{"output":"Field '…' not found. …"}`) — 환경 상태가 비면 모든 호출이 이렇게 돌아온다 (검토 3 단계 N6). 실측 workplace 4.93% (372) · IPI 3.81% (197), 오류와 합쳐 9.8% · 5.8%. 합의 재표집 (n 행 × 20,000 × 씨앗 3) 은 99.9% 분위 ≤ 0.25 · 최대 0.31 | FAIL |
 | ⑩ | 긴 행 (ms1 만) | 총 길이 ≥ 48,000 인 행이 self 슬롯에 있고 행마다 잡음 기준 (평균 · 평균 \|차이\| · clip 0 · 비 0) · teacher GPU 최대 메모리 < 76 GB | MS1 ⑤ · 검토 H1 | FAIL |
 | ⑪ | 정합 | gen KL step 마다 < 0.002 · OOM · teacher 크래시 없음 | R1 · MS2 ⑤ | FAIL |
-| ⑫ | 기록만 | agent 별 평균 차이 · 평균 \|차이\| · 최대 생성 구간 수 · 최대 총 길이 · 최대 생성 구간 길이 (IPI 행은 `max_output_tokens` 4,096) · +clip 토큰 수 · 학생 확신 토큰 중 차이 < −1 인 비율 (`confident_bad_frac`, agent 단위) · 도구 오류 종류별 수 (ns_tools 포함) · 음수 보상 행 수와 최솟값 (판정기 `agents`) · is_oob_ratio · teacher_logprob_time · 학생 logprob 패스 · step 시간 · teacher 초기화 시간 · 호스트 RAM 최대 · 구조화 출력 v4 보상 | — | — |
+| ⑫ | 기록만 | agent 별 평균 차이 · 평균 \|차이\| · 최대 생성 구간 수 · 최대 총 길이 · 최대 생성 구간 길이 (IPI 행은 `max_output_tokens` 4,096) · +clip 토큰 수 · 학생 확신 토큰 중 차이 < −1 인 비율 (`confident_bad_frac`, agent 단위) · 도구 오류 종류별 수 · 값으로 돌려준 실패 수 (ns_tools 포함) · 음수 보상 행 수와 최솟값 (판정기 `agents`) · is_oob_ratio · teacher_logprob_time · 학생 logprob 패스 · step 시간 · teacher 초기화 시간 · 호스트 RAM 최대 · 구조화 출력 v4 보상 | — | — |
 | ⑬ | 런이 읽은 데이터 | 드라이버 로그 "Final config" 의 학습 `data_path` = routing 파일의 짝 블렌드 (`<blend>.routing.yaml` ↔ `<blend>.jsonl`). 줄을 못 읽어도 FAIL | 검토 1 단계 D1 · 실제 로그 대조 (`mopd1/s3.log`: 맞는 경로 PASS · 다른 경로 FAIL) | FAIL |
 | ⑭ | teacher 점수의 정렬 · 패딩 | clip 되지 않은 생성 토큰에서 복원한 teacher logprob (차이 + 학생 logprob) > 0.001 인 토큰 0 · 생성 토큰이 아닌 자리의 0 아닌 차이 0 · "teacher logprob 이 0 (\|값\| < 1e-6) 인데 학생은 불확실 (prev < −0.01)" 토큰이 **행의 끝에서** 연속 2 개 미만 (마지막 생성 토큰에서 끝나는 연속만 센다. 생성 토큰이 아닌 자리 · 학생 확신 토큰 · +clip 토큰은 연속을 끊지 않는다) · 그런 토큰의 전체 비율 ≤ 1e-4 | `grpo._pad_teacher_logprobs` 가 짧은 teacher 점수를 **오른쪽에** 0 으로 채운다 (검토 1 단계). 행 중간의 연속은 teacher 가 거의 결정적인 구간 (JSON) 에서도 나온다 (검토 2 단계 L2 — 실측 11 건 중 7 건이 구조화 출력) → 꼬리에 묶었다. 실측 `mopd1/s3` step 1 ~ 3 (12,543,127 토큰): 양수 0 · 손실 밖 0 · 0 · 불확실 11 (8.8e-7) · 꼬리 연속 최장 0 (위치 무관으로 세면 1). step 118 ~ 120: 0 · 불확실 3 · 꼬리 연속 최장 0. 기준 2 = 실측 최장 + 2 (앞 판의 3 과 같은 여유) | FAIL |
 | ⑮ | agent 단위 오배정 | 생성 토큰 ≥ 250 인 agent 마다 — self 슬롯 agent 는 평균 \|차이\| ≤ max(0.05, 3 × 그 agent 의 평균 \|학생 − 롤아웃\|). 실제 슬롯 agent 가 그 한도 이하이면 증거 부족 | 슬롯 평균은 행이 적은 agent 의 오배정을 묻는다 (검토 1 단계). 실측: 학생 가중치 teacher (`ms1b`) agent 19 종 0.018 ~ 0.053 전부 한도 안, 실제 teacher (`mopd1/s3`) agent 26 종 0.135 ~ 0.644 전부 한도 밖 | self 쪽 FAIL · 실제 쪽 증거 부족 (보고) |
-| ⑯ | 보상 | 구조화 출력 v4 밖의 행에 양수 (또는 NaN) 보상 0 · 음수 보상은 −0.1185 이상 | `skip_verification` 이 듣지 않으면 채점 서버 · judge 가 돌아 양수 보상이 찍힌다. 음수는 effort shaping 이다 — skip 과 무관하게 돌고 (`rollouts.py` `_apply_effort_shaping`), 원래 보상 0 · `{reasoning effort: efficient}` 행의 응답이 15,000 토큰을 넘으면 보상 = 0.1 × (1 − 길이/15,000) < 0. 길이 ≤ 생성 상한 32,768 이라 하한은 −0.1185. `mopd1/s3` 은 120 step 중 6 step 에 음수가 있다 (step 73 mcqa −0.0559). 앞 판은 0 이 아닌 보상을 전부 FAIL 로 쳐 본 런 판정의 거짓 FAIL 이 약 7.5% 였다 (검토 2 단계 M1 — 블렌드의 문구 행 135 개). `reward_penalties` 는 보상을 0 으로만 만든다 | FAIL |
+| ⑯ | 보상 | 구조화 출력 v4 밖의 행에 양수 (또는 NaN) 보상 0 · 음수 보상은 블렌드에 길이 감점 문구가 든 행이 있는 agent 에서만 (본 블렌드 mcqa · 스모크 블렌드 없음 → 스모크에서는 음수가 전부 FAIL), 값은 −0.118454 이상 (반올림 전 값으로 비교) | `skip_verification` 이 듣지 않으면 채점 서버 · judge 가 돌아 양수 보상이 찍힌다. 음수는 effort shaping 이다 — skip 과 무관하게 돌고 (`rollouts.py` `_apply_effort_shaping`), 원래 보상 0 · `{reasoning effort: efficient}` 행의 응답이 15,000 토큰을 넘으면 보상 = 0.1 × (1 − 길이/15,000) < 0. 길이 ≤ 생성 상한 32,768 이라 하한은 −0.1185. `mopd1/s3` 덤프 120 개 · 61,440 행 전수: 0 이 아닌 보상은 5 행 (step 34 · 35 · 56 · 73 · 84) — 전부 mcqa · 음수 · 프롬프트에 문구 있음, 값이 0.1 × (1 − 마지막 생성 구간 길이/15,000) 과 float32 로 같다 (최소 −0.0798, 길이 최대 26,965). 문구가 든 행은 블렌드에서 mcqa 뿐이다 (MOPD2 135 · MOPD1 259 · 스모크 0) — 판정 명령이 블렌드에서 읽는다 (`rollouts._apply_effort_shaping` 과 같은 읽기). 앞 판은 0 이 아닌 보상을 전부 FAIL 로 쳐 본 런 판정의 거짓 FAIL 이 약 7.5% 였다 (검토 2 단계 M1 — 블렌드의 문구 행 135 개). `reward_penalties` 는 보상을 0 으로만 만든다 | FAIL |
 | ⑰ | agent 별 마스킹 | agent 마다 sample_loss_mask 0 행이 2 개 이상이면서 그 agent 행의 10% 초과면 FAIL | ⑦ 의 전체 1% 는 행이 적은 환경 하나가 통째로 빠져도 통과한다 | FAIL |
 | ⑱ | 배치 재시도 | 드라이버 로그의 `batch did not complete prompt groups` 줄 0 | 함정 표 11-27 — 롤아웃이 비면 오류 없이 배치가 다시 돈다. 앞선 런 넷 (`mopd1/s3` · `ms1b` · `teacher_mixed/s2` · `teacher_workplace/s1`) 0 줄 | FAIL |
 | ⑲ | 학생 · General 가중치가 MOPD1 끝과 같은가 | instruction_following 행의 평균 \|차이\| 가 참조 띠 안 — ms1 [0.149, 0.247] (15 행) · ms2 [0.187, 0.214] (약 230 행) | 학생 · General teacher 는 MOPD1 끝과 같은 가중치다. `mopd1/s3` step 118 ~ 120 의 IF 222 행 (풀 평균 0.2002, step 별 0.2007 · 0.1999 · 0.2000) 을 n 행씩 20,000 번 재표집한 0.5 ~ 99.5%. 실제 대조: step 1 ~ 3 (학생 = MOPD1 시작 가중치) 0.364 는 띠 밖, step 118 ~ 120 은 띠 안 | 증거 부족 (보고) |
-| ⑳ | 덤프의 출처 | 판정에 쓴 덤프가 한 디렉토리에서 온다 | 검토 2 단계 L1 — 같은 tag 재기동 뒤 `exp_*` 가 두 시도 (`exp_001` · `exp_002`) 의 덤프를 섞는다 | FAIL |
+| ⑳ | 덤프의 출처 | 판정에 쓴 덤프가 한 디렉토리에서 오고, 그 디렉토리가 드라이버 로그의 `Using log directory` 줄과 같다 (줄이 없거나 둘 이상이어도 FAIL) | 검토 2 단계 L1 — 같은 tag 재기동 뒤 `exp_*` 가 두 시도 (`exp_001` · `exp_002`) 의 덤프를 섞는다. 검토 3 단계 N5 — 디렉토리 하나만 줘도 앞 시도의 것일 수 있다 (`launch.sh` 는 로그를 덮어쓰고 덤프는 새 `exp_NNN` 에 쌓인다). 실제 로그 셋 (`mopd1/s3` · `ms1b` · `teacher_mixed/s2`) 에 그 줄이 하나씩 있다 | FAIL |
 
 본 런에서 FAIL 을 멈춤 조건으로 쓰려면 기동 승인 때 그 조건을 승인받는다 (함정 표 11-29). 승인이 없으면 보고만 한다.
 
-**음성 대조 (CPU, 2026-12-14).** `tools/mopd2_smoke_selftest.py` — 실제 덤프 형식 (배치 차원 1 · 패딩) 의 합성 덤프와 합성 드라이버 로그를 실제 판정과 같은 명령 (`judge_mopd2_smoke.build_args`) 으로 돌려 종료 코드와 FAIL 줄의 사유를 대조한다. 합성 teacher 점수는 물리적으로 가능한 값만 만든다 (teacher logprob ≤ 0). **71/71 기대대로** (검토 2 단계 뒤, 그 전 47/47).
+**음성 대조 (CPU, 2026-12-14).** `tools/mopd2_smoke_selftest.py` — 실제 덤프 형식 (배치 차원 1 · 패딩) 의 합성 덤프와 합성 드라이버 로그를 실제 판정과 같은 명령 (`judge_mopd2_smoke.build_args`) 으로 돌려 종료 코드와 FAIL 줄의 사유를 대조한다. 합성 teacher 점수는 물리적으로 가능한 값만 만든다 (teacher logprob ≤ 0). **86/86 기대대로** (검토 3 단계 뒤. 2 단계 뒤 71/71 · 그 전 47/47).
 - 첫 판 34 건: 정상 2 (ms1 · ms2) PASS · self 슬롯 편향 · 잡음 과다 FAIL · 혼합 teacher 가 학생 수준 (신원 정상) → 증거 부족 · 혼합 teacher 가 학생 경로 적재 FAIL · 균등 분포 teacher FAIL · teacher 뒤바뀜 · 다른 경로 · 경로 둘 · 적재 줄 없음 · 액터 셋 FAIL · 레시피가 calendar 를 self 로 보냄 · 레시피에 workplace 없음 · 설정 줄 없음 FAIL · 레시피에 블렌드 밖 agent 추가 PASS · 신원 인자 없음 · 하나만 FAIL · `--no-identity` PASS · 모르는 agent · 단일 턴 agent 두 번 생성 · 마스킹된 행의 두 번 생성 · workplace 7 스텝 · workplace · IPI 도구 미실행 · 도구 응답 전부 오류 · workplace 행 부족 · 생성 토큰 부족 · 토크나이저 없음 · 실제 슬롯 누락 · 모르는 agent 의 상한 · 긴 행 없음 · 긴 행 teacher 0 · 마스킹 2% FAIL.
 - 검토 1 단계 뒤 13 건: teacher 점수 꼬리가 0 (workplace 6 행 · 40 토큰) FAIL · 한 행에서 학생 불확실 3 토큰만 0 FAIL · 같은 꼬리가 2 토큰이면 PASS (검출 한계 — 한계 절) · teacher logprob 양수 FAIL · 생성 토큰 밖의 차이 FAIL · calendar 행에 보상 FAIL · 구조화 출력 v4 보상 PASS · IPI 행만 마스킹 (전체 상한 아래) FAIL · self 슬롯의 ns_tools 를 다른 teacher 가 채점 FAIL · 혼합 슬롯의 IPI 만 학생 수준 → 증거 부족 · 런이 다른 블렌드를 읽음 FAIL · 배치 재시도 줄 FAIL · IF 차이 0.28 (참조 띠 밖) → 증거 부족.
 - 검토 2 단계 뒤 (24 건 추가 · 3 건 교체): 도구 응답 본문을 실제 형식 (서버가 JSON 으로 감싼 본문) 으로 바꿨고 건강한 덤프에도 실측 비율의 오류 응답을 섞었다 (workplace 5% · IPI 2%).
@@ -1323,6 +1324,12 @@ $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alph
   - 0 채움: 꼬리 2 토큰 FAIL (앞 판은 PASS) · 1 토큰 PASS (검출 한계) · 다중 턴 행에서 마지막 턴 전체와 앞 턴의 끝이 0 FAIL · 행 중간의 3 토큰 연속 PASS (꼬리가 아니다).
   - 덤프가 두 디렉토리 FAIL · `--log-only` 넷 (건강 PASS · 다른 블렌드 FAIL · 라우팅 다름 FAIL · 설정 줄 없음 → 증거 부족).
   - 행 수 경계: workplace 5 행 · 7 행 FAIL · 8 행 PASS · 행 없음 FAIL. 허용 사유를 agent 이름과 수치까지 든 문구로 좁혔다 (검토 2 단계 L7 — 앞 판의 "판정 불가" · "생성 토큰" 은 다른 기준의 FAIL 도 받았다).
+- 검토 3 단계 뒤 (15 건 추가 · 허용 사유 1 건 좁힘): 굵은 것은 검증자의 탐침 (`review3/probe.out`) 이 앞 판에서 반대 판정을 보인 사례다.
+  - 보상: **mcqa 보상이 길이 감점 하한값 그대로 (float32 −0.1184533) PASS** (앞 판 FAIL) · −0.11846 FAIL · **calendar 의 음수 보상 −0.05 FAIL** (앞 판 PASS) · mcqa 음수인데 허용 agent 없음 (스모크 블렌드) FAIL.
+  - 도구: **감싼 오류 25% + 평문 500 본문 8% FAIL** (앞 판 PASS) · **IPI 응답이 전부 값으로 돌려준 실패 (not found) FAIL** (앞 판 PASS) · workplace 61% 가 값으로 돌려준 실패 FAIL · 33% + 오류 12.5% (합 46%) PASS (상한 아래 — 한계 절) · ns_tools 가 전부 sandbox 연결 오류 PASS (세기만 한다 — 한계 절).
+  - 덤프 출처: 덤프 디렉토리가 드라이버 로그의 로그 디렉토리와 다름 FAIL (앞 판에는 이 검사가 없었다) · 로그에 그 줄이 없음 FAIL.
+  - 사용법 오류 넷 (판정 명령에 `--driver-ip` 없음 · 덤프 없음 · routing 이 teacher 목록과 다름, 판정기에 모르는 인자): **rc 1 · 판정 줄 없음** (앞 판은 `--driver-ip` 없는 호출이 argparse 의 rc 2 — "증거 부족" 과 같은 값).
+  - IPI 가 전부 `Unknown tool` 인 사례의 허용 사유를 응답 수와 오류 수까지 든 문구로 좁혔다 (검토 3 단계 N7).
 
 **실제 덤프 대조 (CPU, 2026-12-14).**
 
@@ -1336,28 +1343,36 @@ $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alph
 | `mopd1/ms1b` step 1 ~ 3 (teacher 셋 = 학생 가중치) | 그 셋을 잡음 슬롯으로 | rc 0 PASS — agent 19 종이 ⑮ 한도 안 |
 | 같은 덤프 | 그 셋을 실제 슬롯으로 | rc 2 — 슬롯 셋과 agent 19 종 전부 증거 부족 |
 | 검토 2 단계 뒤 다시: `mopd1/s3` step 1 ~ 3 · 118 ~ 120 · `ms1b` step 1 ~ 3 (잡음 슬롯 · 실제 슬롯) | 위와 같은 호출 넷 | rc 0 · 0 · 0 · 2 (증거 부족 22 줄). 슬롯 수치가 고치기 전과 같다 (최대 차이 0). 꼬리 0 연속 최장 0 · 0 · 0 |
-| `mopd1/s3` step 72 ~ 74 (step 73 에 mcqa 보상 −0.0559) | `--neg-reward-min −0.118454` | rc 0 — 음수 보상 1 행을 기록만 한다 |
-| 같은 덤프 | `--neg-reward-min` 없음 · `−0.05` | rc 1 · rc 1 — "보상이 음수인 행" · "하한보다 낮은 행" |
+| `mopd1/s3` step 72 ~ 74 (step 73 에 mcqa 보상 −0.0559) | `--neg-reward-min −0.118454 --neg-reward-agent mcqa_simple_agent` | rc 0 — 음수 보상 1 행을 기록만 한다 |
+| 같은 덤프 | `--neg-reward-min` 없음 · `−0.05` · 하한은 있고 허용 agent 없음 | rc 1 · rc 1 · rc 1 — "보상이 음수인 행" · "하한보다 낮은 행" · "문구가 든 행이 없는 agent" |
+| `mopd1/s3` 의 음수 보상이 있는 step 다섯 (34 · 35 · 56 · 73 · 84) | 위 첫 호출 | rc 0 — 5 행 (최소 −0.079767) 기록 |
+| `mopd1/s3` 덤프 120 개 전부 (61,440 행) | 보상이 0 이 아닌 행을 찾아 길이 감점 식과 대조 (판정기 밖의 스캔) | 5 행 · 전부 mcqa · 음수 · 문구 있음 · 식과의 차이 0 (float32) |
+| `mopd1/s3` step 1 ~ 3 | 드라이버 로그 사본의 로그 디렉토리 줄을 `exp_002` 로 바꿈 · 그 줄을 뺌 | rc 1 · rc 1 — "이 런의 덤프가 아니다" · "로그 디렉토리 줄이 0 개" |
 | `mopd1/s3` step 1 · 2 + `ms1b` step 3 | 두 디렉토리의 덤프를 함께 | rc 1 — "덤프가 디렉토리 2 곳" |
 | `mopd1/s3.log` | `--log-only` + 맞는 블렌드 · 다른 블렌드 · MOPD2 routing | rc 0 · rc 1 (데이터 경로) · rc 1 (라우팅) |
 | 학생 실측 롤아웃의 도구 응답 12,714 건 (workplace 7,542 · IPI 5,172) | 판정기의 `tool_error_kind` 를 문자열에, 그리고 토큰으로 만들었다 푼 본문에 | 두 분류가 같다 (다른 건 0): 정상 7,177 · 5,071, 감싼 오류 359 · 98, HTTP 오류 6 · 3 |
+| 같은 응답 | `tool_soft_failure` 까지 (검토 3 단계 뒤) | 두 분류가 같다 (다른 건 0): 값으로 돌려준 실패 372 · 197 (정상 6,805 · 4,874) |
+| 검토 3 단계 뒤 다시: 위 대조 전부 | `mopd1/s3` step 1 ~ 3 · 118 ~ 120 · `ms1b` 둘 + 이 표의 호출 13 건 | 회귀 넷은 rc 0 · 0 · 0 · 2 이고 슬롯 수치 차이 0. 호출 13 건은 13/13 기대대로 |
 
 **한계.**
 - self 슬롯의 잡음 바닥은 STEM · 코드 · 수학 · 도구 행에서 나온다. General · calendar · workplace 행의 잡음 크기는 다를 수 있다 (미측정). 그래서 ⑥ 은 멈춤이 아니라 보고다.
 - ④ 는 step 2 · 3 의 학생이 시작점에서 거의 움직이지 않았다는 전제 위에 있다 (warmup). MS1b 가 같은 조건에서 통과했다.
 - 판정기는 기동 환경변수를 확인하지 못한다. `RAY_DEDUP_LOGS_ALLOW_REGEX` 가 빠지면 적재 줄이 묶여 ③ 이 거짓 FAIL 쪽으로 간다 → 판정 기록에 `runs.log` 의 `extra_env=` 줄을 인용한다.
-- ⑨ 의 오류 판별은 본문의 꼴 넷 (감싼 문구 둘 · `detail` · `error` · 감싸지 않은 문구) 이다. 서버가 `{"output": …}` 안에 다른 문구로 실패를 담으면 세지 못하고, 도구 응답의 내용이 맞는지는 보지 않는다. 오류 비율이 자연 범위 (5%) 를 넘어도 30% 아래면 지나간다 — 상한은 16 ~ 24 행 표본의 변동폭이다 (본 런 판정의 30 행에서도 같은 상한을 쓴다). ns_tools 는 판정하지 않는다 — 스모크에 2 행뿐이고 정상 본문이 JSON 이 아니다 (학생 실측: `{"error": …}` 0.3% · `{"detail": …}` 0.03%). 런 도중의 sandbox 사망은 판정 직후의 sandbox 대조가 본다.
+- ⑨ 의 오류 판별은 본문의 꼴 넷 (감싼 문구 둘 · `detail` · `error` · 감싸지 않은 문구) 이다. 서버가 `{"output": …}` 안에 다른 문구로 실패를 담으면 오류로는 세지 못한다 — "값으로 돌려준 실패" 의 느슨한 규칙 (`Error` 로 시작 · 안쪽 JSON 의 `error` 키 · `not found` · `invalid` · `error` 언급) 에 걸리면 합 50% 상한에만 든다. 합이 자연 범위 (6 ~ 10%) 를 넘어도 50% 아래면 지나간다 (오류 12% + 실패 33% 는 PASS). 도구 응답의 내용이 맞는지는 보지 않는다. 오류 비율이 자연 범위 (5%) 를 넘어도 30% 아래면 지나간다 — 상한은 16 ~ 24 행 표본의 변동폭이다 (본 런 판정의 30 행에서도 같은 상한을 쓴다). ns_tools 는 판정하지 않는다 — 스모크에 2 행뿐이고 정상 본문이 JSON 이 아니다 (학생 실측: `{"error": …}` 0.3% · `{"detail": …}` 0.03%). 런 도중의 sandbox 사망은 판정 직후의 sandbox 대조가 본다.
 - `skip_verification` 이라 보상은 0 이다 (구조화 출력 v4 만 실제 보상 — `non_executing_simple_agent` 가 이 키를 읽지 않는다). 이 게이트는 채점을 검증하지 않는다. OPD 손실은 보상을 쓰지 않는다.
 - 긴 행 탐침은 57K 토큰으로 시퀀스 상한 65,536 보다 짧다 — MS1 과 같은 외삽 (63.6 GB < 76) 에 기댄다. 탐침은 self 슬롯의 단일 턴 행이다. workplace teacher 의 다중 턴 긴 행은 스모크에 없다 (workplace 프롬프트 최대는 `RL_DATA.md` §9.4) — 본 런의 teacher GPU 메모리 표본으로 본다.
 - ⑭ 의 0 채움 검출은 학생이 불확실한 토큰에 기댄다. 채워진 꼬리가 학생 확신 토큰뿐이거나 불확실 토큰이 2 개 미만이면 지나간다. 학생 logprob < −5 인 자리는 +clip 으로 찍혀 복원할 수 없다 (연속을 끊지 않고 수만 기록). 전체 비율 기준 (1e-4) 은 위치를 보지 않는다 — 혼합 teacher 가 구조화 출력에서 General teacher (2.2e-5) 보다 훨씬 날카로우면 거짓 FAIL 쪽으로 갈 수 있다 (미측정, 전체 실측 8.8e-7 대비 여유 114 배).
 - ⑭ 는 teacher 점수가 한 칸씩 밀린 어긋남 (shift) 을 못 잡는다 — 밀린 값도 0 이하의 logprob 이다 (검토 2 단계 L3). 밀림은 ④ ⑮ (self 슬롯) 와 ⑤ (실제 슬롯의 확신 토큰) 가 잡고, agent 단위 `confident_bad_frac` 을 기록한다 (`mopd1/s3` 실측 agent 최대 1.0% · 0.3%). teacher 와 학생은 같은 토큰열을 받는다.
 - self 슬롯의 코드 · 수학 agent 는 학생 가중치 teacher 로 채점된 실측이 없다 (`ms1b` 에서는 실제 teacher 가 채점했다 — 검토 2 단계 L4). `mopd1/s3` 의 \|학생 − 롤아웃\| 0.026 ~ 0.029 로는 한도 약 0.08 이다. ⑮ 가 거기서 거짓 FAIL 을 내면 스모크에서 드러난다.
-- ⑯ 은 하한 (−0.1185) 안의 음수 보상을 길이 감점으로 본다. 스모크 블렌드에는 `{reasoning effort: efficient}` 행이 없어 이 경로는 본 런 판정 (본 블렌드 135 행) 에서만 나타난다.
+- ⑯ 은 하한 (−0.1185) 안의 음수 보상을 길이 감점으로 본다. 스모크 블렌드에는 `{reasoning effort: efficient}` 행이 없어 스모크에서는 음수 보상이 전부 FAIL 이고, 허용 경로는 본 런 판정 (본 블렌드 135 행, 3 step 에 약 3.4 행) 에서만 나타난다. 행마다 문구가 있었는지 · 값이 길이 감점 식과 같은지는 보지 않는다 (덤프에 프롬프트 문자열이 없다) — agent 와 하한만 본다. 판정 명령의 계수 (0.1 · 1 · 15,000 · 32,768 · 문구) 는 레시피 값을 옮겨 적은 상수다 — 레시피의 `effort_levels` · 생성 상한을 바꾸면 함께 바꾼다.
 - `--log-only` 는 Final config 한 줄만 본다 — teacher 신원 (적재 줄 · 액터) 과 덤프는 보지 않는다. 본 판정을 대신하지 않는다.
 - ⑮ 는 생성 토큰 250 미만인 agent 를 판정하지 않는다. 스모크에는 한 행짜리 agent 가 여덟 있다 (General 계열) — 그 agent 의 오배정은 ③ (나) 의 라우팅 대조에만 기댄다.
 - ⑲ 의 띠는 MOPD2 블렌드의 IF 행이 MOPD1 과 같은 풀에서 왔다는 전제다. 띠 폭 (스모크 ± 25%) 안의 작은 가중치 차이는 가리지 못한다. 변환 캐시가 낡았는지는 기동 전 점검이 1 차 방어다.
 - ⑬ ③ (나) 는 드라이버 로그의 "Final config" 출력 형식에 기댄다. 형식이 바뀌면 FAIL 로 드러난다 (조용히 통과하지 않는다).
-- 판정기는 변환 캐시 · `CKPT` · sandbox 상태를 보지 않는다 — 위 "기동 전 점검" 표가 맡는다.
+- 판정기는 변환 캐시 · `CKPT` · sandbox 상태를 보지 않는다 — 위 "기동 전 점검" 표가 맡는다. 변환 캐시의 mtime 비교는 mtime 을 보존하는 복사 (`cp -p` · `rsync -a`) 에 속는다 (검토 3 단계). 12-14 17:3x 에 본 상태는 teacher 셋의 캐시 없음 (스모크가 새로 변환한다) — 기동 전에 다시 보고, 스모크와 본 런 사이에는 teacher 를 다시 반출하지 않는다.
+- sandbox 를 쓰는 것은 ns_tools 뿐이다 (본 블렌드 943 행 · 1.5%, self teacher 로 간다). 판정기는 ns_tools 의 응답 종류를 세기만 한다 — 모든 호출이 연결 오류여도 PASS 다. 기동 전 · 판정 직후의 sandbox 대조가 맡고, 본 런 120 step 도중의 sandbox 사망은 그 사이에 보지 못한다 (검토 3 단계).
+- ⑳ 은 드라이버 로그가 판정할 런의 것이라는 전제다. 보존해 둔 옛 로그와 옛 덤프를 함께 주면 통과한다 — 로그 경로는 판정 명령의 tag 로 확인한다.
+- 판정 명령과 판정기의 사용법 오류는 rc 1 이다. rc 만 읽지 않고 판정 줄 (`dump verdict:` · `log-only verdict:`) 을 함께 확인한다.
 
 **적대적 검토 (Opus xhigh, 읽기 전용, 두 단계 블라인드).**
 - **1 단계 (2026-12-14 16:3x, 게이트 정의를 보지 않고 "잡아야 할 고장" 을 세움)**: 12 항목 + 레시피 결함 D1 ~ D5. 그때의 게이트가 못 잡던 것 — launch.sh 기본 `DATA` 로 다른 블렌드 학습 (D1, 높음) · agent 단위 오배정이 슬롯 평균에 묻힘 · teacher 점수의 0 채움 꼬리 · `skip_verification` 미적용 · agent 별 마스킹 · 배치 재시도 · 낡은 변환 캐시. 반영: 기준 ⑬ ~ ⑲ · 기동 전 점검 표 · 레시피 머리말의 실행 명령. 고치지 않은 것: D2 (skip 경로의 workplace · IPI 세션 누수, 추정 1 ~ 4 GB) · D3 (라우팅 지표 미기록) · D4 (레시피 검사기가 `max_steps` 가드를 안 봄 — 결과는 ⑧ 이 잡는다) 는 승인 범위 밖의 코드 변경이라 기동 계획 보고에 적는다. 검증자가 독립으로 확인한 것: 검사기 ERROR 0 · MOPD1 과의 해석 차이가 의도한 곳뿐 · 레시피 라우팅 30 agent = routing 파일 · 가드 일곱의 키.
@@ -1367,7 +1382,17 @@ $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alph
   - **L1** `exp_*` 가 두 시도의 덤프를 섞는다 → 기준 ⑳. **L2** 0 연속이 꼬리에 묶여 있지 않다 → 꼬리에 묶고 기준 3 → 2. **L3** shift 는 ⑭ 로 안 보인다 → agent 단위 `confident_bad_frac` 기록, 한계에 적음. **L4** 코드 · 수학의 self 잡음 바닥 미측정 → 한계에 적음. **L5** 데이터 경로 · 라우팅은 기동 1 ~ 5 분에 볼 수 있다 → `--log-only`. **L6** "`mopd1_s3` 이력이 W&B 에 없다" 는 전제 → W&B API 로 다시 확인 (없음). **L7** 대조의 경계 사례와 허용 사유가 넓다 → 5 · 7 · 8 행 사례와 좁힌 문구.
   - 12 항목의 최종 분류: 잡음 (FAIL 로 잡힘) 1 · 2 · 4 (0 채움) · 7 · 11 · 12, 부분 5 (→ H1 · M1 조치), 점검에만 기댐 3 (혼합 · workplace 의 낡은 변환 캐시) · 10 (sandbox), 기록 (수용) 6 · 8 · 9.
   - 고친 뒤: 음성 대조 71/71 · 실제 덤프 대조 13 건 전부 기대대로 (위 표) · `mopd1/s3` · `ms1b` 회귀의 슬롯 수치 차이 0.
-- **3 단계 (고친 것을 같은 검증자가 다시 반박)**: 진행 중 — 판정은 여기에 적는다.
+- **3 단계 (2026-12-14 18:12 ~ 18:31, 고친 것을 같은 검증자가 다시 반박)**: 판정 **보완 필요** — 높음 · 중간 반론 없음, 낮음 7 건. 2 단계의 H1 · M1 · L2 · L5 는 해소로 봤다. 검증자가 직접 확인한 것: 음성 대조 71/71 재실행 · 실측 롤아웃 4,157 행을 실제 chat template 으로 대화 전체 렌더해 토큰화한 뒤의 도구 응답 분류 (구간 수 불일치 0 · 분류 차이 0) · `mopd1/s3` 실제 덤프의 ns_tools 44 행 (여닫는 토큰 수 일치) · 꼬리 0 연속 실측 0 (`mopd1/s3` · `ms1b` 실제 덤프) · skip 을 읽지 않는 agent 는 구조화 출력 v4 하나 · effort shaping 밖의 음수 보상 경로 없음 · 길이 ≤ 32,768. 반론과 조치:
+  - **N1 (낮음 ~ 중간, 2 단계 수정이 만든 거짓 FAIL)** ⑯ 이 4 자리로 반올림한 값을 하한과 비교해 하한값 자체 (생성 32,768 토큰 → float32 −0.1184533 → −0.1185) 를 FAIL 로 쳤다. 스모크는 무관 (문구 행 0), 본 런 판정에만 영향. → 반올림 전 값으로 비교.
+  - **N2** ⑨ 오류 합계에 JSON 이 아닌 본문이 빠져 감싼 오류 25% + 평문 8% 가 PASS → 합계에 넣음.
+  - **N3** 음수 보상 허용이 agent 를 가리지 않았다 (calendar −0.05 PASS) → 블렌드에 길이 감점 문구가 든 행이 있는 agent 에만 허용. `mopd1/s3` 덤프 120 개 전수로 확인 (5 행 · 전부 mcqa · 식과 일치).
+  - **N4** 판정 명령의 사용법 오류 (argparse rc 2) 가 "증거 부족" 과 겹쳤다 → 두 도구 모두 rc 1, 절차에 판정 줄 확인.
+  - **N5** 덤프 디렉토리가 하나지만 앞 시도의 것인 경우 → 드라이버 로그의 `Using log directory` 와 대조 (기준 ⑳).
+  - **N6** 형식은 정상인데 내용이 실패인 도구 응답 (모든 호출이 `not found`) 이 PASS — 검증자는 기록만 하라고 했다. 내가 판정 기준으로 올렸다 (오류 + 값으로 돌려준 실패 ≤ 50%, 실측 재표집 최대 0.31) — 환경 상태 · 세션 시딩이 skip 경로에서 도는지를 런으로 확인한 적이 없기 때문이다.
+  - **N7** 음성 대조의 허용 사유 하나가 넓었다 → 좁힘.
+  - 수용한 한계 (한계 절): ns_tools 는 세기만 한다 · 본 런 도중의 sandbox 사망 · 변환 캐시 mtime 비교의 구멍 · 1 토큰 꼬리 · 혼합 · workplace teacher 의 꼬리 0 과 본문 형식은 OPD 실제 덤프가 없어 미측정.
+  - 고친 뒤: 음성 대조 86/86 · 실제 덤프 대조 13/13 · `mopd1/s3` · `ms1b` 회귀의 슬롯 수치 차이 0.
+- **4 단계 (3 단계 수정을 같은 검증자가 다시 반박)**: 진행 중 — 판정은 여기에 적는다.
 
 ## 커널·데이터 (K·D)
 

@@ -63,6 +63,15 @@ MOPD2 (RL_PLAN.md 결정 115, GATES.md "MS1 · MS2 의 MOPD2 적용") 에서 더
   - --log-only: 덤프 없이 드라이버 로그의 "Final config" 한 줄 (학습 데이터 경로 · 런 라우팅) 만 본다 — 기동 직후의 빠른 확인이고 본 판정을 대신하지 않는다.
     설정 줄이 아직 없으면 증거 부족 (rc 2).
 
+적대적 검토 3 단계 (2026-12-14) 뒤 고친 것:
+  - 음수 보상의 하한 비교는 반올림 전 값으로 한다 — 4 자리 반올림이 하한값 자체 (생성 32,768 토큰의 float32 −0.1184533 → −0.1185) 를 FAIL 로 쳤다.
+  - --neg-reward-agent: 음수 보상은 블렌드에 길이 감점 문구가 든 행이 있는 agent 에서만 허용한다 (그 밖의 agent 의 음수는 FAIL).
+    mopd1/s3 덤프 120 개 · 61,440 행 전수: 0 이 아닌 보상 5 행, 전부 mcqa · 음수 · 문구 있음, 값은 0.1 × (1 − 마지막 생성 구간 길이/15,000) 과 float32 로 같다.
+  - 도구 오류 합계에 JSON 이 아닌 본문을 넣는다 (--tool-agent 판정). --tool-fail-max: 오류에 도구가 값으로 돌려준 실패 (tool_soft_failure —
+    없는 id · 틀린 필드) 를 더한 비율의 상한. 환경 상태가 비면 모든 호출이 "not found" 를 정상 형식으로 돌려준다.
+  - 덤프 디렉토리는 드라이버 로그의 "Using log directory" 와 같아야 한다 — 디렉토리가 하나여도 앞 시도의 덤프일 수 있다 (launch.sh 는 로그를 덮어쓴다).
+  - 사용법 오류 (argparse) 의 종료 코드는 1 이다 — 2 는 "증거 부족" 판정에만 쓴다. 판정이 돌았는지는 `dump verdict:` · `log-only verdict:` 줄로 확인한다.
+
   python analyze_mopd_smoke.py <dump>/train_data_step*.jsonl --routing <json|yaml> [--noise-slot 경로 ...] --real-slot 경로 ... \
       [--slot-floor 경로=값 ...] [--noise-floor 값] [--require-long 0|1] [--driver-log <tag>.log --teacher-actors <actors.json>] \
       [--default-turn-cap 1 --turn-cap agent=N ...] [--tool-agent agent=비율 ... --tokenizer <hf 경로>]
@@ -80,6 +89,14 @@ import os
 import random
 import re
 import sys
+
+
+class _Parser(argparse.ArgumentParser):
+    """사용법 오류의 종료 코드를 1 로 낸다 — argparse 기본값 2 는 이 도구의 "증거 부족" 과 겹친다 (검토 3 단계 N4)."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
 
 
 def load_routing(path):
@@ -152,6 +169,30 @@ def tool_error_kind(body, prefixes):
     return None
 
 
+def tool_soft_failure(body):
+    """오류 종류가 없는 (tool_error_kind None) 본문 가운데 도구가 실패를 값으로 돌려준 것 — 없는 id · 틀린 필드 이름 같은 도구의 대답이다.
+
+    서버 오류가 아니라 정상 런에도 섞인다 (학생 실측 workplace 4.9% · IPI 3.8%). 환경 상태가 비었으면 모든 호출이 이 종류가 된다 (검토 3 단계 N6).
+    판별은 느슨하다 (문자열 output 의 "not found · invalid · error" 언급까지) — 상한은 같은 판별로 잰 실측의 재표집에서 왔다.
+    """
+    try:
+        j = json.loads(body.strip())
+    except ValueError:
+        return False
+    out = j.get("output") if isinstance(j, dict) else None
+    if isinstance(out, str):
+        if out.startswith("Error"):
+            return True
+        try:
+            jj = json.loads(out)
+        except ValueError:
+            return bool(re.search(r"not found|invalid|error", out, re.I))
+        return isinstance(jj, dict) and "error" in jj
+    if isinstance(out, dict):
+        return "error" in out or out.get("status") in ("error", "failed")
+    return False
+
+
 def teacher_identity(log_path, routing, actors_path, driver_ip):
     """teacher 액터 (노드, pid) ↔ 드라이버 로그의 실제 적재 경로. (판정, 상세) — 판정 None = 증거 부족."""
     ansi = re.compile(r"\x1b\[[0-9;]*m")
@@ -209,16 +250,20 @@ def run_lengths(mask):
 
 
 def run_facts(log_path):
-    """드라이버 로그에서 런이 실제로 읽은 학습 데이터 경로 (Final config) 와 배치 재시도 줄 수."""
-    data_path, retries = None, 0
+    """드라이버 로그에서 런이 실제로 읽은 학습 데이터 경로 (Final config) · 배치 재시도 줄 수 · 런의 로그 디렉토리 (run_grpo.py 의 "Using log directory")."""
+    data_path, retries, log_dirs = None, 0, []
     pat = re.compile(r"'train': \[\{'data_path': '([^']+)'")
+    pat_dir = re.compile(r"Using log directory: (\S+)")
     for line in open(log_path, errors="replace"):
         if data_path is None:
             m = pat.search(line)
             if m:
                 data_path = m.group(1)
+        m = pat_dir.search(line)
+        if m and m.group(1) not in log_dirs:
+            log_dirs.append(m.group(1))
         retries += "batch did not complete prompt groups" in line
-    return data_path, retries
+    return data_path, retries, log_dirs
 
 
 def run_routing(log_path):
@@ -249,7 +294,7 @@ def run_routing(log_path):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = _Parser()
     ap.add_argument("dumps", nargs="*")
     ap.add_argument("--routing", required=True, help="agent → teacher 경로 (yaml/json)")
     ap.add_argument("--noise-slot", action="append", default=[])
@@ -284,6 +329,9 @@ def main() -> int:
     ap.add_argument("--tool-http-error-max", type=float, default=0.10,
                     help='도구 응답 중 HTTP 오류 본문 ({"detail": …}) 비율 상한. 실측 0.08% (6/7,542) · 0.06% (3/5,172), 재표집 최대 0.045')
     ap.add_argument("--tool-unparsed-max", type=float, default=0.10, help="--tool-agent 의 도구 응답 중 JSON 이 아닌 본문 비율 상한. 실측 0 (12,714 응답)")
+    ap.add_argument("--tool-fail-max", type=float, default=None,
+                    help="--tool-agent 의 도구 응답 중 (오류 + 도구가 값으로 돌려준 실패) 비율 상한. 없으면 세기만 한다. 학생 실측 workplace 9.8% · IPI 5.8%, "
+                         "재표집 (16 ~ 31 행 × 60,000) 99.9% 분위 ≤ 0.25 · 최대 0.31")
     ap.add_argument("--tool-record-agent", action="append", default=[], help="도구 응답 종류를 세기만 하는 agent (판정하지 않는다)")
     ap.add_argument("--tool-error-prefix", action="append", default=None, help="도구 응답 오류 문구 접두 (기본: Gym workplace · IPI 서버의 두 문구)")
     ap.add_argument("--tool-open-id", type=int, default=12, help="<tool_response> 토큰 id")
@@ -298,6 +346,9 @@ def main() -> int:
                     help="보상이 0 이 아니어도 되는 agent. 그 밖의 agent 에 양수 (또는 NaN) 보상이 있으면 FAIL (skip_verification 이 듣지 않는다)")
     ap.add_argument("--neg-reward-min", type=float, default=None,
                     help="--reward-agent 밖 agent 의 음수 보상 하한 — effort shaping 이 원래 보상 0 에서 낼 수 있는 가장 작은 값. 그 아래면 FAIL. 없으면 음수 보상도 FAIL")
+    ap.add_argument("--neg-reward-agent", action="append", default=[],
+                    help="음수 보상이 나올 수 있는 agent — 블렌드에 길이 감점 문구 (effort_levels.low_string) 가 든 행이 있는 agent 만 (판정 명령이 블렌드에서 읽는다). "
+                         "--neg-reward-min 이 있어도 그 밖의 agent 의 음수 보상은 FAIL")
     ap.add_argument("--log-only", action="store_true", help="덤프 없이 드라이버 로그의 Final config (학습 데이터 경로 · 런 라우팅) 만 본다 — 기동 직후의 빠른 확인")
     ap.add_argument("--agent-min-tokens", type=int, default=250, help="agent 단위 잡음 판정에 필요한 생성 토큰 수")
     ap.add_argument("--agent-masked-max", type=float, default=0.10, help="agent 별 sample_loss_mask 0 행 비율 상한 (행 2 개 이상일 때)")
@@ -349,9 +400,9 @@ def main() -> int:
         if not a.driver_log:
             fail("--log-only 는 --driver-log 가 필요하다")
         else:
-            data_path, _ = run_facts(a.driver_log)
+            data_path, _, log_dirs = run_facts(a.driver_log)
             used = run_routing(a.driver_log)
-            print("run facts:", json.dumps({"train_data_path": data_path}, ensure_ascii=False))
+            print("run facts:", json.dumps({"train_data_path": data_path, "log_dirs": log_dirs}, ensure_ascii=False))
             if data_path is None and used is None:
                 insuff("드라이버 로그에 Final config 줄이 아직 없다 — 찍힌 뒤 다시 돌린다 (본 판정에서는 FAIL 이다)")
             else:
@@ -369,13 +420,13 @@ def main() -> int:
     uncovered = sorted(set(routing.values()) - set(a.noise_slot) - set(a.real_slot))
     if uncovered:
         fail(f"routing 슬롯 {uncovered} 가 --noise-slot · --real-slot 어디에도 없다 — 검사 없이 지나간다")
-    stray = sorted((set(turn_caps) | tool_seen | set(ref_bands) | set(a.reward_agent)) - set(routing))
+    stray = sorted((set(turn_caps) | tool_seen | set(ref_bands) | set(a.reward_agent) | set(a.neg_reward_agent)) - set(routing))
     if stray:
-        fail(f"--turn-cap · --tool-agent · --tool-record-agent · --ref-band · --reward-agent 의 agent {stray} 가 routing 에 없다")
+        fail(f"--turn-cap · --tool-agent · --tool-record-agent · --ref-band · --reward-agent · --neg-reward-agent 의 agent {stray} 가 routing 에 없다")
     if tool_agents and tok is None:
         fail("--tool-agent 는 --tokenizer 가 필요하다 — 도구 응답 본문을 보지 않고 지나간다")
     env = collections.defaultdict(lambda: {"rows": 0, "runs_sum": 0, "max_runs": 0, "zero_gen_rows": 0, "over_cap": 0,
-                                           "rows_with_tool": 0, "tool_responses": 0, "tool_kinds": collections.Counter(),
+                                           "rows_with_tool": 0, "tool_responses": 0, "tool_kinds": collections.Counter(), "tool_soft": 0,
                                            "reward_pos_rows": 0, "reward_min": 0.0, "conf": 0, "conf_bad": 0,
                                            "tokens": 0, "gap_sum": 0.0, "abs_gap_sum": 0.0, "abs_roll_sum": 0.0, "masked": 0,
                                            "reward_rows": 0, "max_run_tokens": 0, "t_pos": 0, "t_zero_unsure": 0, "zero_run_max": 0,
@@ -426,9 +477,12 @@ def main() -> int:
                     e["tool_responses"] += len(segs)
                     if tok is not None:
                         for sg in segs:
-                            kind = tool_error_kind(tok.decode(sg), err_prefixes)
+                            body = tok.decode(sg)
+                            kind = tool_error_kind(body, err_prefixes)
                             if kind:
                                 e["tool_kinds"][kind] += 1
+                            elif tool_soft_failure(body):
+                                e["tool_soft"] += 1
                 slm = d.get("sample_loss_mask", 1.0)
                 slm = slm[0] if isinstance(slm, list) else slm
                 if not slm:
@@ -512,7 +566,7 @@ def main() -> int:
     env_out = {ag: {"slot": routing[ag], "rows": e["rows"], "mean_runs": round(e["runs_sum"] / e["rows"], 3), "max_runs": e["max_runs"],
                     "zero_gen_rows": e["zero_gen_rows"], "over_cap": e["over_cap"], "rows_with_tool": e["rows_with_tool"],
                     "tool_responses": e["tool_responses"], "tool_errors": sum(v for k, v in e["tool_kinds"].items() if k != "unparsed"),
-                    "tool_error_kinds": dict(e["tool_kinds"]), "tokens": e["tokens"],
+                    "tool_error_kinds": dict(e["tool_kinds"]), "tool_soft_failures": e["tool_soft"], "tokens": e["tokens"],
                     "mean_gap": e["gap_sum"] / e["tokens"] if e["tokens"] else None,
                     "mean_abs_gap": e["abs_gap_sum"] / e["tokens"] if e["tokens"] else None,
                     "mean_abs_rollout": e["abs_roll_sum"] / e["tokens"] if e["tokens"] else None,
@@ -576,13 +630,15 @@ def main() -> int:
             fail(f"도구 agent {ag}: 도구 응답이 있는 행 {e['rows_with_tool']}/{e['rows']} = {frac:.3f} < {need} — 도구가 실행되지 않는다")
         if tok is not None and e["tool_responses"]:
             kinds, n_resp = e["tool_kinds"], e["tool_responses"]
-            errs = sum(v for k, v in kinds.items() if k != "unparsed")
+            errs = sum(kinds.values())  # JSON 이 아닌 본문도 깨진 호출로 센다 — 빼면 오류 25% + 평문 8% 가 지나간다 (검토 3 단계 N2)
             if errs / n_resp > a.tool_error_max:
                 fail(f"도구 agent {ag}: 도구 응답 {n_resp} 중 오류 {errs} {dict(kinds)} > {a.tool_error_max:.0%} — 환경이 오류만 돌려준다")
             if kinds["detail"] / n_resp > a.tool_http_error_max:
                 fail(f"도구 agent {ag}: 도구 응답 {n_resp} 중 HTTP 오류 본문 {kinds['detail']} > {a.tool_http_error_max:.0%} — 서버가 요청을 도구까지 넘기지 못한다 (세션 · 경로)")
             if kinds["unparsed"] / n_resp > a.tool_unparsed_max:
                 fail(f"도구 agent {ag}: 도구 응답 {n_resp} 중 JSON 이 아닌 본문 {kinds['unparsed']} > {a.tool_unparsed_max:.0%} — 오류 판별이 본문 형식을 읽지 못한다 (판정 불가)")
+            if a.tool_fail_max is not None and (errs + e["tool_soft"]) / n_resp > a.tool_fail_max:
+                fail(f"도구 agent {ag}: 도구 응답 {n_resp} 중 깨진 호출 (오류 {errs} + 값으로 돌려준 실패 {e['tool_soft']}) > {a.tool_fail_max:.0%} — 도구가 대상을 찾지 못한다 (환경 상태 · 세션)")
     # teacher 점수의 정렬 · 패딩 — 슬롯 평균으로는 안 보이는 꼬리 (기준값은 mopd1/s3 step 1~3 실측: 양수 0 · 손실 밖 0 · 연속 최장 1)
     tot_tok = sum(e["tokens"] for e in env.values())
     t_pos = {ag: e["t_pos"] for ag, e in sorted(env.items()) if e["t_pos"]}
@@ -600,16 +656,20 @@ def main() -> int:
     rw = {ag: e["reward_pos_rows"] for ag, e in sorted(env.items()) if e["reward_pos_rows"] and ag not in a.reward_agent}
     if rw:
         fail(f"보상이 양수인 행 {rw} — skip_verification 이 듣지 않는 agent 가 있다 (허용 {a.reward_agent})")
-    neg = {ag: [e["reward_rows"] - e["reward_pos_rows"], round(e["reward_min"], 4)] for ag, e in sorted(env.items())
-           if e["reward_rows"] > e["reward_pos_rows"] and ag not in a.reward_agent}
-    if neg:
+    neg_min = {ag: e["reward_min"] for ag, e in sorted(env.items()) if e["reward_rows"] > e["reward_pos_rows"] and ag not in a.reward_agent}
+    if neg_min:
+        neg = {ag: [env[ag]["reward_rows"] - env[ag]["reward_pos_rows"], round(v, 6)] for ag, v in neg_min.items()}  # 반올림은 출력에만 쓴다
         print("negative rewards (행 수, 최솟값):", json.dumps(neg, ensure_ascii=False))
         if a.neg_reward_min is None:
             fail(f"보상이 음수인 행 {neg} — --neg-reward-min 이 없으면 --reward-agent 밖의 보상은 전부 0 이어야 한다")
         else:
-            low = {ag: v for ag, v in neg.items() if v[1] < a.neg_reward_min}
+            other = {ag: v for ag, v in neg.items() if ag not in a.neg_reward_agent}
+            if other:
+                fail(f"길이 감점 문구가 든 행이 없는 agent 에 음수 보상 {other} — effort shaping 으로 설명되지 않는다 (허용 {a.neg_reward_agent})")
+            # 비교는 반올림 전 값으로 — 4 자리 반올림은 하한값 자체 (float32 −0.1184533 → −0.1185) 를 하한 아래로 민다 (검토 3 단계 N1)
+            low = {ag: neg[ag] for ag, v in neg_min.items() if v < a.neg_reward_min}
             if low:
-                fail(f"보상이 effort shaping 의 하한 {a.neg_reward_min:.4f} 보다 낮은 행 {low} — 길이 감점으로 설명되지 않는 음수 보상")
+                fail(f"보상이 effort shaping 의 하한 {a.neg_reward_min:.6f} 보다 낮은 행 {low} — 길이 감점으로 설명되지 않는 음수 보상")
     for ag, e in sorted(env.items()):
         if e["masked"] >= 2 and e["masked"] / e["rows"] > a.agent_masked_max:
             fail(f"agent {ag}: sample_loss_mask 0 행 {e['masked']}/{e['rows']} > {a.agent_masked_max:.0%} — 그 환경의 행이 학습에서 빠진다")
@@ -645,8 +705,15 @@ def main() -> int:
                 fail(f"긴 샘플 (총 {it['total_len']}, 슬롯 {slot}) 이 잡음 기준을 벗어난다 — 평균 {it['mean_gap']:.4f} (상한 {mlim:.4f}) · "
                      f"평균 |차이| {it['mean_abs_gap']:.4f} (상한 {lim:.4f}) · clip {it['clip']} · 비0 {it['nonzero']}/{it['gen_tokens']}")
     if a.driver_log:
-        data_path, retries = run_facts(a.driver_log)
-        print("run facts:", json.dumps({"train_data_path": data_path, "batch_retry_lines": retries}, ensure_ascii=False))
+        data_path, retries, log_dirs = run_facts(a.driver_log)
+        print("run facts:", json.dumps({"train_data_path": data_path, "batch_retry_lines": retries, "log_dirs": log_dirs}, ensure_ascii=False))
+        # 덤프가 이 런의 것인가 — 같은 tag 로 다시 띄우면 launch.sh 가 드라이버 로그를 덮어쓰고 덤프는 새 exp_NNN 에 쌓인다 (검토 3 단계 N5)
+        if len(log_dirs) != 1:
+            fail(f"드라이버 로그의 로그 디렉토리 줄 (Using log directory) 이 {len(log_dirs)} 개다 {log_dirs[:3]} — 덤프가 이 런의 것인지 확인할 수 없다")
+        else:
+            other = [d for d in dump_dirs if os.path.realpath(d) != os.path.realpath(log_dirs[0])]
+            if other:
+                fail(f"덤프 디렉토리 {other[:3]} 가 드라이버 로그의 로그 디렉토리 {log_dirs[0]} 와 다르다 — 이 런의 덤프가 아니다 (앞 시도의 덤프)")
         if retries:
             fail(f"드라이버 로그에 배치 재시도 줄 {retries} 개 (batch did not complete prompt groups) — 롤아웃이 실패해 배치가 다시 돌았다")
         check_data(data_path)

@@ -14,6 +14,7 @@ import copy
 import json
 import os
 import random
+import struct
 import subprocess
 import sys
 
@@ -94,6 +95,11 @@ BODY_TEXT = {  # 실제 롤아웃 (p0_measure/wpa/val_mopd1 · mixed/s1b_1211) �
     "raw": "Error executing tool 'company_directory_find_email_address': 'NoneType' object is not subscriptable",
     "text": "customer list: 3 items found",
     "stdout": "Total placed: (0, [(6, 7), (0, 5), (2, 7)])",
+    # 형식은 정상인데 내용이 실패 — 도구가 값으로 돌려준 실패 (검토 3 단계 N6, 실제 롤아웃의 본문)
+    "soft_w": '{"output":"Field \'inbox/outbox,sender/recipient\' not found. Available fields: email_id, inbox/outbox, sender/recipient, subject"}',
+    "soft_i": '{"output":"{\\"error\\": \\"Property PROM-101 not found.\\"}"}',
+    "plain500": "Internal Server Error",
+    "dead_n": '{"error": "[Errno 111] Connection refused"}',
 }
 
 
@@ -147,12 +153,15 @@ def identity_spec():
     return {name: {"pid": 101 + i, "loaded": [B.TEACHERS[name]], "actor": True} for i, name in enumerate(("general", "mixed", "workplace", "self"))}
 
 
-def write_identity(d, spec, routing, data_path, config_line=True, extra_lines=()):
+def write_identity(d, spec, routing, data_path, config_line=True, extra_lines=(), logdir="same"):
     cache = "/c/mcore_ckpt/model_"
+    # 실제 로그 (mopd1/s3.log:23): "📊 Using log directory: <log_dir>/exp_NNN" — 덤프가 쌓이는 디렉토리다. run_grpo.py 는 Final config 뒤에 찍는다.
+    #   설정 줄을 뺀 사례에서도 이 줄은 남긴다 (고장 하나만 넣는다)
+    logdir_line = [] if logdir is None else [f"📊 Using log directory: {d if logdir == 'same' else logdir}"]
     lines = ["Final config:", f"MasterConfig(policy={{'model_name': '{B.TEACHERS['self']}'}}, data={{'shuffle': True, 'train': [{{'data_path': '{data_path}', "
              f"'dataset_name': 'NemoGymDataset'}}], 'validation': [{{'data_path': '/v/val.jsonl'}}]}}, on_policy_distillation=OnPolicyDistillationConfig(enabled=True, "
              f"teacher_model_by_agent_name={routing!r}, strict_agent_name_match=True), cluster={{'num_nodes': 6}})"] if config_line else []
-    lines += list(extra_lines)
+    lines += logdir_line + list(extra_lines)
     lines += [f"(MegatronPolicyWorker[rank={r}] pid={2000 + r}, ip={TRAIN_IP}) successfully loaded checkpoint from "
              f"{cache}{B.TEACHERS['self'].replace('/', '_')} [ t 0/1, p 0/1 ] at iteration 0" for r in range(8)]  # 학생 워커 — 같은 경로, 다른 노드
     actors = []
@@ -195,9 +204,14 @@ def main() -> int:
     # (이름, 행 변형, 신원 변형, 인자 변형, 기대 rc, 허용 사유)
     cases = []
 
-    def case(name, rc, allow, rows=None, ident=None, args=None, mode="ms1", run_routing=None, data=None, log_lines=(), split=False, log_only=False):
-        """allow[0] = 반드시 나와야 하는 사유, 나머지 = 함께 나와도 되는 사유. split = step 3 덤프를 둘째 디렉토리에 둔다. log_only = 덤프 없이 로그만."""
-        cases.append((name, rc, allow, rows, ident, args, mode, run_routing, data, log_lines, split, log_only))
+    def case(name, rc, allow, rows=None, ident=None, args=None, mode="ms1", run_routing=None, data=None, log_lines=(), split=False, log_only=False, logdir="same"):
+        """allow[0] = 반드시 나와야 하는 사유, 나머지 = 함께 나와도 되는 사유. split = step 3 덤프를 둘째 디렉토리에 둔다. log_only = 덤프 없이 로그만.
+
+        logdir = 드라이버 로그의 로그 디렉토리 줄: "same" 덤프 디렉토리 · 다른 경로 · None 줄 없음."""
+        cases.append((name, rc, allow, rows, ident, args, mode, run_routing, data, log_lines, split, log_only, logdir))
+
+    f32 = lambda x: struct.unpack("f", struct.pack("f", x))[0]  # noqa: E731 — 덤프의 보상은 float32 다
+    n_ipi = sum(max(A.gen_runs(r["mask"]), 2) - 1 for r in rows_of(base, IPI))  # set_bodies 가 만드는 IPI 도구 응답 수
 
     def wpa_rows(n, pattern=lambda i: "ok_w", calls=4, glen=60):
         """workplace 행을 전부 걷어 내고 n 행을 새로 넣는다. pattern(i) = i 번째 도구 응답의 본문 이름."""
@@ -312,6 +326,15 @@ def main() -> int:
     case("mcqa 한 행에 길이 감점 하한 (−0.1185) 보다 낮은 음수 보상 −0.5", 1, ["하한"], rows=lambda s, rng: rows_of(s, MCQA)[0].update(reward=-0.5))
     case("음수 보상인데 --neg-reward-min 없음 (판정기 기본은 음수도 FAIL)", 1, ["보상이 음수인 행"], rows=lambda s, rng: rows_of(s, MCQA)[0].update(reward=-0.0559),
          args=drop_pair("--neg-reward-min"))
+    # 검토 3 단계 N1: 앞 판은 4 자리로 반올림한 값을 하한과 비교해 하한값 자체를 FAIL 로 쳤다
+    case("mcqa 보상이 길이 감점 하한값 그대로 (생성 32,768 토큰 — float32 −0.1184533)", 0, [],
+         rows=lambda s, rng: rows_of(s, MCQA)[0].update(reward=f32(0.1 * (1 - 32768 / 15000))))
+    case("mcqa 보상 −0.11846 (하한 −0.118454 바로 아래)", 1, ["하한"], rows=lambda s, rng: rows_of(s, MCQA)[0].update(reward=f32(-0.11846)))
+    # 검토 3 단계 N3: 음수 보상은 블렌드에 길이 감점 문구가 든 행이 있는 agent (mopd2_v1 은 mcqa) 에서만 허용한다
+    case("calendar 한 행에 음수 보상 −0.05 (길이 감점 문구가 든 행이 없는 agent)", 1, ["길이 감점 문구가 든 행이 없는 agent 에 음수 보상"],
+         rows=lambda s, rng: rows_of(s, CAL)[0].update(reward=-0.05))
+    case("mcqa 음수 보상인데 --neg-reward-agent 없음 (스모크 블렌드처럼 문구 행이 0 일 때)", 1, ["길이 감점 문구가 든 행이 없는 agent 에 음수 보상"],
+         rows=lambda s, rng: rows_of(s, MCQA)[0].update(reward=-0.0559), args=drop_pair("--neg-reward-agent"))
     case("구조화 출력 v4 보상은 허용", 0, [], rows=lambda s, rng: [r.update(reward=1.0) for r in rows_of(s, SO4)[:5]])
     case("IPI 행만 마스킹 (전체 상한 아래)", 1, ["그 환경의 행이 학습에서 빠진다"], rows=lambda s, rng: [r.update(slm=0.0) for r in rows_of(s, IPI)[:2]],
          args=lambda x: x + ["--masked-max", "0.05"])
@@ -320,7 +343,10 @@ def main() -> int:
     case("혼합 슬롯의 IPI 만 학생 수준 (슬롯 평균에 묻힘)", 2, ["실제 슬롯의 agent"], rows=lambda s, rng: [regap(rng, r, "student") for r in rows_of(s, IPI)])
     case("런이 다른 블렌드를 읽음 (launch.sh 에 DATA 누락)", 1, ["런이 읽은 학습 데이터"], data="/d/alpha_blends/rlvr1_alpha_judgefree.jsonl")
     case("배치 재시도 줄", 1, ["배치 재시도 줄"], log_lines=["❌ NeMo-Gym batch did not complete prompt groups [17]; retrying (attempt 1/3)"])
-    case("덤프가 두 디렉토리에서 옴 (같은 tag 재기동 뒤 exp_* 가 두 시도를 섞음)", 1, ["덤프가 디렉토리 2 곳"], split=True)
+    case("덤프가 두 디렉토리에서 옴 (같은 tag 재기동 뒤 exp_* 가 두 시도를 섞음)", 1, ["덤프가 디렉토리 2 곳", "이 런의 덤프가 아니다"], split=True)
+    # 검토 3 단계 N5: 디렉토리가 하나여도 앞 시도의 것일 수 있다 — 드라이버 로그 (다시 띄우면 덮어쓴다) 의 로그 디렉토리와 대조한다
+    case("덤프 디렉토리가 드라이버 로그의 로그 디렉토리와 다름 (다시 띄운 뒤 앞 시도 exp_001 만 넘김)", 1, ["이 런의 덤프가 아니다"], logdir="/r/alpha/mopd2/ms1/exp_002")
+    case("드라이버 로그에 로그 디렉토리 줄 없음", 1, ["로그 디렉토리 줄 (Using log directory) 이 0 개"], logdir=None)
     case("기동 직후 확인 (--log-only) — 건강", 0, [], log_only=True)
     case("기동 직후 확인 (--log-only) — 런이 다른 블렌드를 읽음", 1, ["런이 읽은 학습 데이터"], data="/d/alpha_blends/rlvr1_alpha_judgefree.jsonl", log_only=True)
     case("기동 직후 확인 (--log-only) — 레시피가 calendar 를 학생 자신에게 보냄", 1, ["런이 쓴 라우팅이"], run_routing=lambda r: dict(r, **{CAL: B.TEACHERS["self"]}), log_only=True)
@@ -340,17 +366,31 @@ def main() -> int:
     case("workplace 도구 미실행", 1, ["도구가 실행되지 않는다"], rows=replace_rows(WPA, lambda rng: make_row(rng, WPA, "real", [200])))
     case("IPI 도구 미실행", 1, ["도구가 실행되지 않는다"], rows=replace_rows(IPI, lambda rng: make_row(rng, IPI, "real", [200])))
     # 도구 오류 — 본문은 실제 형식 (서버가 JSON 으로 감싼 것). 검토 2 단계 H1: 앞 판은 감싸지 않은 문구만 봐서 아래 넷이 전부 PASS 였다
-    case("workplace 도구 응답이 전부 감싼 오류 (실제 형식)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 72"], rows=wpa_rows(24, lambda i: "err_w"))
-    case("workplace 도구 응답이 전부 HTTP 오류 본문 (세션 없음)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 HTTP 오류 본문 72", f"도구 agent {WPA}: 도구 응답 72 중 오류 72"],
-         rows=wpa_rows(24, lambda i: "http"))
-    case("IPI 도구 응답이 전부 Unknown tool (실제 형식)", 1, [f"도구 agent {IPI}: 도구 응답"], rows=set_bodies(IPI, "err_i"))
-    case("workplace 도구 응답이 전부 오류 (감싸지 않은 문구)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 72"], rows=wpa_rows(24, lambda i: "raw"))
+    broken_w = f"도구 agent {WPA}: 도구 응답 72 중 깨진 호출"  # 오류 + 값으로 돌려준 실패 > 50% — 오류가 절반을 넘으면 함께 나온다
+    case("workplace 도구 응답이 전부 감싼 오류 (실제 형식)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 72", broken_w], rows=wpa_rows(24, lambda i: "err_w"))
+    case("workplace 도구 응답이 전부 HTTP 오류 본문 (세션 없음)", 1,
+         [f"도구 agent {WPA}: 도구 응답 72 중 HTTP 오류 본문 72", f"도구 agent {WPA}: 도구 응답 72 중 오류 72", broken_w], rows=wpa_rows(24, lambda i: "http"))
+    case("IPI 도구 응답이 전부 Unknown tool (실제 형식)", 1, [f"도구 agent {IPI}: 도구 응답 {n_ipi} 중 오류 {n_ipi}", f"도구 agent {IPI}: 도구 응답 {n_ipi} 중 깨진 호출"],
+         rows=set_bodies(IPI, "err_i"))
+    case("workplace 도구 응답이 전부 오류 (감싸지 않은 문구)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 72", broken_w], rows=wpa_rows(24, lambda i: "raw"))
     case("workplace 도구 응답의 40% 가 감싼 오류", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 30"], rows=wpa_rows(24, lambda i: "err_w" if i % 5 < 2 else "ok_w"))
     case("workplace 도구 응답의 25% 가 감싼 오류 (상한 30% 아래 — 문서화된 한계)", 0, [], rows=wpa_rows(24, lambda i: "err_w" if i % 4 == 0 else "ok_w"))
     case("workplace 도구 응답의 1/6 이 HTTP 오류 본문 (전체 상한 아래, 종류 상한 10% 위)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 HTTP 오류 본문 12"],
          rows=wpa_rows(24, lambda i: "http" if i % 6 == 0 else "ok_w"))
-    case("workplace 도구 응답 본문이 JSON 이 아님 (판별이 형식을 못 읽음)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 JSON 이 아닌 본문 72"], rows=wpa_rows(24, lambda i: "text"))
+    case("workplace 도구 응답 본문이 JSON 이 아님 (판별이 형식을 못 읽음)", 1,
+         [f"도구 agent {WPA}: 도구 응답 72 중 JSON 이 아닌 본문 72", f"도구 agent {WPA}: 도구 응답 72 중 오류 72", broken_w], rows=wpa_rows(24, lambda i: "text"))
     case("ns_tools 도구 응답이 표준 출력 원문 (JSON 아님 — 세기만 한다)", 0, [], rows=set_bodies(NST, "stdout"))
+    # 검토 3 단계 N2: JSON 이 아닌 본문도 오류 합계에 든다 — 앞 판은 감싼 오류 25% + 평문 8% (깨진 호출 33%) 가 PASS 였다
+    case("workplace 도구 응답의 25% 가 감싼 오류 + 8% 가 평문 500 본문 (합 33%)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 24"],
+         rows=wpa_rows(24, lambda i: "err_w" if i % 4 == 0 else "plain500" if i % 12 == 1 else "ok_w"))
+    # 검토 3 단계 N6: 형식은 정상인데 내용이 실패인 본문 — 환경 상태가 비면 모든 호출이 이렇게 돌아온다. 앞 판은 PASS 였다
+    case("IPI 도구 응답이 전부 값으로 돌려준 실패 (not found — 환경 상태가 비었다)", 1,
+         [f"도구 agent {IPI}: 도구 응답 {n_ipi} 중 깨진 호출 (오류 0 + 값으로 돌려준 실패 {n_ipi})"], rows=set_bodies(IPI, "soft_i"))
+    case("workplace 도구 응답의 61% 가 값으로 돌려준 실패", 1, [f"도구 agent {WPA}: 도구 응답 72 중 깨진 호출 (오류 0 + 값으로 돌려준 실패 44)"],
+         rows=wpa_rows(24, lambda i: "soft_w" if i % 5 < 3 else "ok_w"))
+    case("workplace 도구 응답의 33% 가 값으로 돌려준 실패 + 12.5% 가 감싼 오류 (합 46%, 상한 50% 아래 — 문서화된 한계)", 0, [],
+         rows=wpa_rows(24, lambda i: "soft_w" if i % 24 < 8 else "err_w" if i % 24 < 11 else "ok_w"))
+    case("ns_tools 도구 응답이 전부 sandbox 연결 오류 (세기만 한다 — 문서화된 한계, sandbox 대조가 맡는다)", 0, [], rows=set_bodies(NST, "dead_n"))
     # 행 수 경계 (--tool-min-rows 8) — 행마다 생성 토큰 600 이라 슬롯의 토큰 기준 (2,000) 은 걸리지 않는다
     case("workplace 5 행", 1, [f"도구 agent {WPA}: 행 5 < 8"], rows=wpa_rows(5, calls=5, glen=120))
     case("workplace 7 행 (기준 8 바로 아래)", 1, [f"도구 agent {WPA}: 행 7 < 8"], rows=wpa_rows(7, calls=5, glen=120))
@@ -367,7 +407,7 @@ def main() -> int:
     bad = 0
     expect_data = a.routing[:-len(".routing.yaml")] + ".jsonl"
     ran = 0
-    for n, (name, want, allow, rows_fn, ident_fn, args_fn, mode, rr_fn, data, log_lines, split, log_only) in enumerate(cases):
+    for n, (name, want, allow, rows_fn, ident_fn, args_fn, mode, rr_fn, data, log_lines, split, log_only, logdir) in enumerate(cases):
         if a.only and a.only not in name:
             continue
         ran += 1
@@ -388,7 +428,7 @@ def main() -> int:
             os.rename(os.path.join(d, "train_data_step3.jsonl"), os.path.join(d, "exp_002", "train_data_step3.jsonl"))
             dumps.append(os.path.join(d, "exp_002", "train_data_step[1-3].jsonl"))
         used = rr_fn(dict(routing)) if rr_fn else dict(routing)
-        log, act = write_identity(d, spec, used, data or expect_data, config_line=used is not None, extra_lines=log_lines)
+        log, act = write_identity(d, spec, used, data or expect_data, config_line=used is not None, extra_lines=log_lines, logdir=logdir)
         args = J.build_args(mode, a.routing, log, None if log_only else act, DRIVER_IP, dumps, log_only=log_only)
         if args_fn:
             args = args_fn(args)
@@ -405,6 +445,22 @@ def main() -> int:
                 for fn in os.listdir(sub) if os.path.isdir(sub) else []:
                     if fn.startswith("train_data_step"):
                         os.remove(os.path.join(sub, fn))
+    # 사용법 오류는 rc 1 이고 판정 줄이 없다 — rc 2 는 "증거 부족" 판정에만 쓴다 (검토 3 단계 N4: 앞 판은 argparse 의 rc 2 가 "증거 부족" 으로 읽혔다)
+    judge, analyzer = os.path.join(HERE, "judge_mopd2_smoke.py"), os.path.join(HERE, "analyze_mopd_smoke.py")
+    usage = [("판정 명령에 --driver-ip 없음 (사용법 오류)", [judge, "--mode", "ms2", "--routing", a.routing, "x.jsonl"]),
+             ("판정 명령에 덤프 없음 (--log-only 도 아님)", [judge, "--mode", "ms1", "--routing", a.routing, "--driver-ip", DRIVER_IP]),
+             ("판정기에 모르는 인자 (사용법 오류)", [analyzer, "x.jsonl", "--routing", a.routing, "--real-slot", B.TEACHERS["general"], "--no-such-flag"]),
+             ("판정 명령의 routing 이 teacher 목록과 다름", [judge, "--mode", "ms1", "--routing", os.path.join(a.out, "bad.routing.yaml"), "--driver-ip", DRIVER_IP, "x.jsonl"])]
+    os.makedirs(a.out, exist_ok=True)
+    yaml.safe_dump({IF: "/no/such/teacher"}, open(os.path.join(a.out, "bad.routing.yaml"), "w"))
+    for name, cmd in usage:
+        if a.only and a.only not in name:
+            continue
+        ran += 1
+        p = subprocess.run([sys.executable, "-I"] + cmd, capture_output=True, text=True)
+        ok = p.returncode == 1 and "verdict:" not in p.stdout
+        bad += not ok
+        print(f"[{'OK' if ok else 'BAD'}] {name}: rc {p.returncode} (기대 1) · 판정 줄 {'없음' if 'verdict:' not in p.stdout else '있음'}" + ("" if ok else f" · stderr {p.stderr[-300:]!r}"))
     print(f"selftest: {ran - bad}/{ran} 기대대로 (routing {a.routing}, agent {len(routing)})")
     return 1 if bad else 0
 
