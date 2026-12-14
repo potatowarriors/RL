@@ -17,7 +17,11 @@
 #      상한 없는 재호출을 막는다. MOPD1 에서는 Code·Math 행이 이 재호출로 두 턴째를 만들었다 — KNOWN_ISSUES 11-10)
 #   ⑤ structured_outputs_v4 는 non_executing_simple_agent 라 skip_verification 을 읽지 않는다 — 그 행만 코드 채점 보상이 찍힌다 (loss 와 무관, judge 없음)
 #
-# 실행: RECIPE=examples/configs/alpha/mopd2_alpha.yaml examples/configs/alpha/runs/launch.sh mopd2 <tag>
+# 실행 (DATA · VAL 은 반드시 준다 — launch.sh 는 안 주면 기본 블렌드 rlvr1 을 data.train.data_path 로 넣어 이 파일의 data 절을 덮는다.
+#   rlvr1 의 agent 는 전부 아래 배정 표에 있어 strict 검사도 통과한다. 명령 전문과 판정은 docs/GATES.md "MS1 · MS2 의 MOPD2 적용"):
+#   RECIPE=examples/configs/alpha/mopd2_alpha.yaml DATA=<mopd_blends>/mopd2_v1.jsonl VAL=<mopd_blends>/mopd2_v1_val.jsonl \
+#   CKPT=<repo>/results/alpha/mopd2/ckpt_<tag> EXTRA_ENV="RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.loaded.checkpoint" \
+#   examples/configs/alpha/runs/launch.sh mopd2 <tag> env.should_log_nemo_gym_responses=false   # 뒤 인자 = step 덤프 켬 (첫 step 판정용)
 defaults: mopd1_alpha.yaml
 
 checkpointing:

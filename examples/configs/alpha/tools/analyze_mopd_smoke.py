@@ -34,6 +34,20 @@ MOPD2 (RL_PLAN.md 결정 115, GATES.md "MS1 · MS2 의 MOPD2 적용") 에서 더
   - --tool-agent agent=비율 (+ --tokenizer): 그 agent 의 행 중 도구 응답 (<tool_response> 토큰, 생성 구간 2 이상) 이 하나라도 있는 행의 비율이
     기준 이상이어야 하고, 도구 응답 본문이 오류 문구 (--tool-error-prefix) 로 시작하는 비율이 --tool-error-max 이하여야 한다. skip_verification 은
     보상을 0 으로 고정하므로 도구가 실제로 실행됐는지는 궤적에서만 보인다. 행이 --tool-min-rows 보다 적으면 판정 불가 = FAIL.
+  - 런 라우팅: 드라이버 로그 "Final config" 의 teacher_model_by_agent_name 이 --routing 과 agent 마다 같아야 한다 (없거나 다르면 FAIL).
+적대적 검토 1 단계 (2026-12-14) 뒤 더한 것 — 기준값은 mopd1/s3 · ms1b 실제 덤프에서 쟀다 (GATES.md 기준 ⑬ ~ ⑲):
+  - --expect-data: 드라이버 로그 "Final config" 의 학습 data_path 가 이 경로와 같아야 한다. launch.sh 는 DATA 를 안 주면 기본 블렌드를 넣는다.
+  - teacher 점수의 정렬 · 패딩 (늘 켬): clip 되지 않은 생성 토큰에서 teacher logprob 을 차이 + 학생 logprob 으로 복원한다. 양수 (> 1e-3) 토큰 · 생성 토큰 밖의
+    0 아닌 차이가 있으면 FAIL. "teacher logprob 이 정확히 0 인데 학생은 불확실 (prev < --confident-lp)" 토큰이 한 행에서 --teacher-zero-run-max 개 이어지거나
+    전체 비율이 --teacher-zero-frac-max 를 넘으면 FAIL — 짧은 teacher 점수를 0 으로 채운 꼬리다 (grpo._pad_teacher_logprobs). 학생 확신 토큰과 +clip 토큰은
+    연속을 끊지 않는다 (채워진 꼬리 안에서도 나온다).
+  - agent 단위 (--agent-min-tokens 이상): 잡음 슬롯의 agent 는 평균 |차이| ≤ max(--noise-abs-max, --noise-vs-rollout × 그 agent 의 평균 |학생 − 롤아웃|) (넘으면 FAIL),
+    실제 슬롯의 agent 가 그 한도 이하이면 증거 부족. 슬롯 평균은 행이 적은 agent 하나의 오배정을 묻는다.
+  - --reward-agent: 0 이 아닌 보상은 이 agent 행에만 허용한다 (늘 켬 — 인자가 없으면 모든 agent 의 보상이 0 이어야 한다).
+  - agent 별 마스킹: sample_loss_mask 0 행이 2 개 이상이면서 그 agent 행의 --agent-masked-max 초과면 FAIL.
+  - 배치 재시도: 드라이버 로그의 `batch did not complete prompt groups` 줄이 있으면 FAIL (--driver-log 가 있을 때).
+  - --ref-band agent=하한,상한: 그 agent 의 평균 |차이| 가 띠 밖이면 증거 부족 (같은 학생 · teacher 가중치의 앞선 런 값과 대조).
+  종료 코드 2 (증거 부족) 는 실제 슬롯의 잡음 바닥 · 실제 슬롯 agent 의 잡음 한도 · 참조 띠에 쓴다.
 
   python analyze_mopd_smoke.py <dump>/train_data_step*.jsonl --routing <json|yaml> [--noise-slot 경로 ...] --real-slot 경로 ... \
       [--slot-floor 경로=값 ...] [--noise-floor 값] [--require-long 0|1] [--driver-log <tag>.log --teacher-actors <actors.json>] \
@@ -47,6 +61,7 @@ import collections
 import glob
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -137,6 +152,33 @@ def teacher_identity(log_path, routing, actors_path, driver_ip):
     return True, detail
 
 
+def run_lengths(mask):
+    """token_loss_mask 의 연속 1 구간 길이 목록 — 구간 수 = 모델이 생성한 턴 수."""
+    out, cur = [], 0
+    for m in mask:
+        if m:
+            cur += 1
+        elif cur:
+            out.append(cur)
+            cur = 0
+    if cur:
+        out.append(cur)
+    return out
+
+
+def run_facts(log_path):
+    """드라이버 로그에서 런이 실제로 읽은 학습 데이터 경로 (Final config) 와 배치 재시도 줄 수."""
+    data_path, retries = None, 0
+    pat = re.compile(r"'train': \[\{'data_path': '([^']+)'")
+    for line in open(log_path, errors="replace"):
+        if data_path is None:
+            m = pat.search(line)
+            if m:
+                data_path = m.group(1)
+        retries += "batch did not complete prompt groups" in line
+    return data_path, retries
+
+
 def run_routing(log_path):
     """런이 실제로 쓴 agent → teacher 경로. 드라이버 로그의 "Final config" (MasterConfig repr) 에서 읽는다. 못 읽으면 None.
 
@@ -199,11 +241,22 @@ def main() -> int:
     ap.add_argument("--tool-open-id", type=int, default=12, help="<tool_response> 토큰 id")
     ap.add_argument("--tool-close-id", type=int, default=13, help="</tool_response> 토큰 id")
     ap.add_argument("--tokenizer", help="도구 응답 본문을 풀 토크나이저 (HF 경로) — --tool-agent 에 필수")
+    ap.add_argument("--teacher-zero-run-max", type=int, default=3,
+                    help="한 행에서 'teacher logprob 이 정확히 0 인데 학생은 불확실 (prev < --confident-lp)' 토큰이 연속으로 이만큼 나오면 FAIL — "
+                         "teacher 점수가 짧아 0 으로 채워진 꼬리 (grpo._pad_teacher_logprobs). mopd1/s3 step 1~3 실측: 최장 1 (1,536 행)")
+    ap.add_argument("--teacher-zero-frac-max", type=float, default=1e-4, help="위 토큰의 전체 비율 상한. 실측 8.8e-7 (11 / 12,543,127) · ms1b 0")
+    ap.add_argument("--reward-agent", action="append", default=[],
+                    help="보상이 0 이 아니어도 되는 agent. 그 밖의 agent 에 0 이 아닌 보상이 있으면 FAIL (skip_verification 이 듣지 않는다)")
+    ap.add_argument("--agent-min-tokens", type=int, default=250, help="agent 단위 잡음 판정에 필요한 생성 토큰 수")
+    ap.add_argument("--agent-masked-max", type=float, default=0.10, help="agent 별 sample_loss_mask 0 행 비율 상한 (행 2 개 이상일 때)")
+    ap.add_argument("--expect-data", help="런이 읽었어야 할 학습 데이터 경로 — 드라이버 로그의 Final config 와 대조한다 (launch.sh 는 DATA 를 안 주면 기본 블렌드를 넣는다)")
+    ap.add_argument("--ref-band", action="append", default=[], help="agent=하한,상한 — 그 agent 의 평균 |차이| 가 띠 밖이면 증거 부족 (보고)")
     a = ap.parse_args()
     routing = load_routing(a.routing)
     floors = {k: float(v) for k, v in (x.rsplit("=", 1) for x in a.slot_floor)}
     turn_caps = {k: int(v) for k, v in (x.rsplit("=", 1) for x in a.turn_cap)}
     tool_agents = {k: float(v) for k, v in (x.rsplit("=", 1) for x in a.tool_agent)}
+    ref_bands = {k: tuple(float(y) for y in v.split(",")) for k, v in (x.rsplit("=", 1) for x in a.ref_band)}
     err_prefixes = tuple(a.tool_error_prefix or ["Error executing tool", "Unknown tool"])
     tok = None
     if tool_agents and a.tokenizer:
@@ -227,14 +280,16 @@ def main() -> int:
     uncovered = sorted(set(routing.values()) - set(a.noise_slot) - set(a.real_slot))
     if uncovered:
         fail(f"routing 슬롯 {uncovered} 가 --noise-slot · --real-slot 어디에도 없다 — 검사 없이 지나간다")
-    stray = sorted((set(turn_caps) | set(tool_agents)) - set(routing))
+    stray = sorted((set(turn_caps) | set(tool_agents) | set(ref_bands) | set(a.reward_agent)) - set(routing))
     if stray:
-        fail(f"--turn-cap · --tool-agent 의 agent {stray} 가 routing 에 없다")
+        fail(f"--turn-cap · --tool-agent · --ref-band · --reward-agent 의 agent {stray} 가 routing 에 없다")
     if tool_agents and tok is None:
         fail("--tool-agent 는 --tokenizer 가 필요하다 — 도구 응답 본문을 보지 않고 지나간다")
     env = collections.defaultdict(lambda: {"rows": 0, "runs_sum": 0, "max_runs": 0, "zero_gen_rows": 0, "over_cap": 0,
                                            "rows_with_tool": 0, "tool_responses": 0, "tool_errors": 0,
-                                           "tokens": 0, "gap_sum": 0.0, "abs_gap_sum": 0.0})
+                                           "tokens": 0, "gap_sum": 0.0, "abs_gap_sum": 0.0, "abs_roll_sum": 0.0, "masked": 0,
+                                           "reward_rows": 0, "max_run_tokens": 0, "t_pos": 0, "t_zero_unsure": 0, "zero_run_max": 0,
+                                           "nonloss_adv": 0, "max_total_len": 0, "clip_pos": 0})
 
     st = collections.defaultdict(collections.Counter)
     sums = collections.defaultdict(lambda: collections.defaultdict(float))
@@ -259,8 +314,14 @@ def main() -> int:
                 true_len = true_len[0] if isinstance(true_len, list) else true_len
                 ids = un(d["token_ids"])
                 ids = ids[:true_len] if true_len is not None else ids
-                runs = gen_runs(mask[:true_len] if true_len is not None else mask)
+                rl = run_lengths(mask[:true_len] if true_len is not None else mask)
+                runs = len(rl)
                 e = env[ag]
+                e["max_run_tokens"] = max([e["max_run_tokens"]] + rl)
+                rew = d.get("rewards", 0.0)
+                while isinstance(rew, list):
+                    rew = rew[0] if rew else 0.0
+                e["reward_rows"] += bool(rew)
                 e["rows"] += 1
                 e["runs_sum"] += runs
                 e["max_runs"] = max(e["max_runs"], runs)
@@ -277,17 +338,35 @@ def main() -> int:
                 slm = slm[0] if isinstance(slm, list) else slm
                 if not slm:
                     st[slot]["masked_samples"] += 1
+                    e["masked"] += 1
                     continue
                 total_len = d.get("input_lengths")
                 total_len = total_len[0] if isinstance(total_len, list) else total_len
                 if total_len is None:
                     total_len = len(un(d["token_ids"]))
                 st[slot]["samples"] += 1
-                n = nz = clip = conf = conf_bad = 0
+                n = nz = clip = conf = conf_bad = zrun = 0
                 s_gap = s_sq = s_abs = s_roll = 0.0
+                e["max_total_len"] = max(e["max_total_len"], total_len)
                 for m, x, p, g in zip(mask, adv, prev, gen):
                     if not m:
+                        e["nonloss_adv"] += x != 0.0  # teacher 점수가 생성 토큰 밖에 실렸다 = 정렬 어긋남
+                        zrun = 0
                         continue
+                    if abs(abs(x) - a.clip) >= 1e-6:  # clip 되지 않은 토큰에서만 teacher logprob (= 차이 + 학생 logprob) 을 복원할 수 있다
+                        t = x + p
+                        e["t_pos"] += t > 1e-3
+                        if abs(t) >= 1e-6:
+                            zrun = 0
+                        elif p < a.confident_lp:  # teacher 0 · 학생 불확실 — 0 으로 채워진 자리의 표지
+                            e["t_zero_unsure"] += 1
+                            zrun += 1
+                            e["zero_run_max"] = max(e["zero_run_max"], zrun)
+                        # teacher 0 · 학생 확신: 채워진 꼬리 안에서도 나오고 정상에서도 나온다 — 세지도 끊지도 않는다
+                    elif x > 0:
+                        e["clip_pos"] += 1  # +clip: teacher 0 · 학생 logprob < −clip 과도 맞는다 — 끊지 않는다 (기록)
+                    else:
+                        zrun = 0
                     n += 1
                     s_gap += x
                     s_sq += x * x
@@ -298,9 +377,10 @@ def main() -> int:
                     if p >= a.confident_lp:
                         conf += 1
                         conf_bad += x < a.confident_bad_gap
-                e["tokens"] += n  # agent 별 차이는 기록만 한다 (슬롯 안 도메인별 분해 — 판정은 슬롯 단위)
+                e["tokens"] += n
                 e["gap_sum"] += s_gap
                 e["abs_gap_sum"] += s_abs
+                e["abs_roll_sum"] += s_roll
                 sums[slot]["gap"] += s_gap
                 sums[slot]["abs_gap"] += s_abs
                 sums[slot]["abs_roll"] += s_roll
@@ -337,7 +417,11 @@ def main() -> int:
                     "zero_gen_rows": e["zero_gen_rows"], "over_cap": e["over_cap"], "rows_with_tool": e["rows_with_tool"],
                     "tool_responses": e["tool_responses"], "tool_errors": e["tool_errors"], "tokens": e["tokens"],
                     "mean_gap": e["gap_sum"] / e["tokens"] if e["tokens"] else None,
-                    "mean_abs_gap": e["abs_gap_sum"] / e["tokens"] if e["tokens"] else None} for ag, e in sorted(env.items())}
+                    "mean_abs_gap": e["abs_gap_sum"] / e["tokens"] if e["tokens"] else None,
+                    "mean_abs_rollout": e["abs_roll_sum"] / e["tokens"] if e["tokens"] else None,
+                    "masked": e["masked"], "reward_rows": e["reward_rows"], "max_run_tokens": e["max_run_tokens"], "max_total_len": e["max_total_len"],
+                    "teacher_lp_positive": e["t_pos"], "teacher_lp_zero_unsure": e["t_zero_unsure"], "teacher_zero_run_max": e["zero_run_max"],
+                    "nonloss_adv_nonzero": e["nonloss_adv"], "clip_pos": e["clip_pos"]} for ag, e in sorted(env.items())}
     print(json.dumps({"files": len(files), "unknown_agents": dict(unknown), "slots": res, "agents": env_out}, indent=1, ensure_ascii=False))
 
     if unknown:
@@ -394,6 +478,45 @@ def main() -> int:
             fail(f"도구 agent {ag}: 도구 응답이 있는 행 {e['rows_with_tool']}/{e['rows']} = {frac:.3f} < {need} — 도구가 실행되지 않는다")
         if tok is not None and e["tool_responses"] and e["tool_errors"] / e["tool_responses"] > a.tool_error_max:
             fail(f"도구 agent {ag}: 도구 응답 {e['tool_responses']} 중 오류 {e['tool_errors']} > {a.tool_error_max:.0%} — 환경이 오류만 돌려준다")
+    # teacher 점수의 정렬 · 패딩 — 슬롯 평균으로는 안 보이는 꼬리 (기준값은 mopd1/s3 step 1~3 실측: 양수 0 · 손실 밖 0 · 연속 최장 1)
+    tot_tok = sum(e["tokens"] for e in env.values())
+    t_pos = {ag: e["t_pos"] for ag, e in sorted(env.items()) if e["t_pos"]}
+    if t_pos:
+        fail(f"복원한 teacher logprob (차이 + 학생 logprob) 이 양수인 토큰 {t_pos} — teacher 점수가 생성 토큰과 어긋났다")
+    nl = {ag: e["nonloss_adv"] for ag, e in sorted(env.items()) if e["nonloss_adv"]}
+    if nl:
+        fail(f"생성 토큰이 아닌 자리에 0 이 아닌 차이 {nl} — teacher 점수가 생성 토큰과 어긋났다")
+    zr = {ag: e["zero_run_max"] for ag, e in sorted(env.items()) if e["zero_run_max"] >= a.teacher_zero_run_max}
+    zt = sum(e["t_zero_unsure"] for e in env.values())
+    if zr:
+        fail(f"teacher logprob 이 0 으로 채워진 구간 (학생은 불확실) — agent 별 최장 연속 {zr} ≥ {a.teacher_zero_run_max}: teacher 점수가 행보다 짧다")
+    if tot_tok and zt / tot_tok > a.teacher_zero_frac_max:
+        fail(f"teacher logprob 이 0 으로 채워진 토큰 (학생은 불확실) {zt}/{tot_tok} > {a.teacher_zero_frac_max}")
+    rw = {ag: e["reward_rows"] for ag, e in sorted(env.items()) if e["reward_rows"] and ag not in a.reward_agent}
+    if rw:
+        fail(f"보상이 0 이 아닌 행 {rw} — skip_verification 이 듣지 않는 agent 가 있다 (허용 {a.reward_agent})")
+    for ag, e in sorted(env.items()):
+        if e["masked"] >= 2 and e["masked"] / e["rows"] > a.agent_masked_max:
+            fail(f"agent {ag}: sample_loss_mask 0 행 {e['masked']}/{e['rows']} > {a.agent_masked_max:.0%} — 그 환경의 행이 학습에서 빠진다")
+    # agent 단위 — 슬롯 평균에 묻히는 오배정 (ms1b 실측: 학생 가중치 teacher 의 agent 19 종 전부 한도 안, 최소 271 토큰)
+    for ag, e in sorted(env.items()):
+        if e["tokens"] < a.agent_min_tokens:
+            continue
+        lim = max(a.noise_abs_max, a.noise_vs_rollout * e["abs_roll_sum"] / e["tokens"])
+        mag = e["abs_gap_sum"] / e["tokens"]
+        if routing[ag] in a.noise_slot and mag > lim:
+            fail(f"잡음 슬롯의 agent {ag}: 평균 |차이| {mag:.4f} > {lim:.4f} — 학생 시작점이 아닌 teacher 가 채점했다")
+        elif routing[ag] in a.real_slot and mag <= lim:
+            insuff(f"실제 슬롯의 agent {ag}: 평균 |차이| {mag:.4f} ≤ agent 잡음 한도 {lim:.4f} — 학생과 구분되지 않는다 "
+                   "(학생 가중치가 채점했거나 teacher 가 이 agent 에서 학생과 같다)")
+    for ag, (lo, hi) in sorted(ref_bands.items()):
+        e = env.get(ag)
+        if not e or e["tokens"] < a.agent_min_tokens:
+            insuff(f"참조 띠 agent {ag}: 생성 토큰 {e['tokens'] if e else 0} < {a.agent_min_tokens} — 대조할 수 없다")
+            continue
+        mag = e["abs_gap_sum"] / e["tokens"]
+        if not lo <= mag <= hi:
+            insuff(f"참조 띠 agent {ag}: 평균 |차이| {mag:.4f} 가 띠 [{lo}, {hi}] 밖 — 학생이나 그 teacher 의 가중치가 참조 때와 다르다")
     if a.require_long and not any(long_rows[s] for s in a.noise_slot):
         fail(f"잡음 슬롯에 총 길이 ≥ {a.long_min} 인 샘플이 없다 — teacher 메모리 탐침이 실행되지 않았다")
     for slot in a.noise_slot:
@@ -406,6 +529,17 @@ def main() -> int:
             if abs(it["mean_gap"]) > mlim or it["mean_abs_gap"] > lim or it["clip"] or it["nonzero"] == 0:
                 fail(f"긴 샘플 (총 {it['total_len']}, 슬롯 {slot}) 이 잡음 기준을 벗어난다 — 평균 {it['mean_gap']:.4f} (상한 {mlim:.4f}) · "
                      f"평균 |차이| {it['mean_abs_gap']:.4f} (상한 {lim:.4f}) · clip {it['clip']} · 비0 {it['nonzero']}/{it['gen_tokens']}")
+    if a.driver_log:
+        data_path, retries = run_facts(a.driver_log)
+        print("run facts:", json.dumps({"train_data_path": data_path, "batch_retry_lines": retries}, ensure_ascii=False))
+        if retries:
+            fail(f"드라이버 로그에 배치 재시도 줄 {retries} 개 (batch did not complete prompt groups) — 롤아웃이 실패해 배치가 다시 돌았다")
+        if a.expect_data and data_path is None:
+            fail("드라이버 로그에서 런이 읽은 학습 데이터 경로를 읽지 못했다 — --expect-data 와 대조할 수 없다")
+        elif a.expect_data and os.path.realpath(data_path) != os.path.realpath(a.expect_data):
+            fail(f"런이 읽은 학습 데이터 {data_path} 가 기대 {a.expect_data} 와 다르다 — launch.sh 에 DATA 를 주지 않으면 기본 블렌드로 돈다")
+    elif a.expect_data:
+        fail("--expect-data 는 --driver-log 가 필요하다")
     have_id = bool(a.driver_log and a.teacher_actors)
     if not have_id and (not a.no_identity or a.driver_log or a.teacher_actors):
         fail("teacher 신원 검사에는 --driver-log 와 --teacher-actors 가 둘 다 필요하다 — 끄려면 둘 다 빼고 --no-identity")

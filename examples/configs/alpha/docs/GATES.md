@@ -1249,11 +1249,24 @@ INPUT=$NRL_ROOT/p0_measure/term_pivot/tc_probe_mixed/input_s2.jsonl B_CK=$PWD/re
 
 **입력.** 스모크 블렌드 `mopd_blends/mopd2_smoke_v1.jsonl` 192 행 + 검증 16 행 (`tools/build_mopd2_smoke_blend.py` — 본 블렌드 `mopd2_v1.jsonl` 에서 몫별 고정 수 190 행, agent 30 종이 모두 한 행 이상, + 렌더 프롬프트 57,261 · 56,836 토큰 swe_pivot 2 행 = teacher 1 장 메모리 탐침, self 슬롯). teacher 별 행: General 44 · 혼합 56 · workplace 24 · self 68. 구조 검사 `verify_rl_blend.py` OK · `check_alpha_recipe.py` ERROR 0 (본 설정 · 스모크 설정).
 
-**실행.** 스모크는 2 노드 16 장 · 저장 끔 · W&B 끔 · 새 tag. 본 런은 덤프를 켠 채 (`env.should_log_nemo_gym_responses=false`) step 1 ~ 3 을 `--mode ms2` 로 판정한다. 기동 전: teacher 변환 캐시가 없거나 HF safetensors 보다 새것인지 본다 (12-14: MOPD1 120 만 캐시 있음 12-11 20:14 > HF 11-11, 나머지 셋 없음 → 변환 3 회).
+**실행.** 스모크는 2 노드 16 장 · 저장 끔 · W&B 끔 · 새 tag. 본 런은 덤프를 켠 채 (`env.should_log_nemo_gym_responses=false`) step 1 ~ 3 을 `--mode ms2` 로 판정한다.
+
+**기동 전 점검 (판정기가 볼 수 없는 것 — 검토 1 단계).**
+
+| 점검 | 왜 |
+|---|---|
+| `DATA` · `VAL` 을 반드시 준다 | `launch.sh` 는 안 주면 기본 블렌드 (rlvr1) 를 `data.train.data_path` 로 넣는다. rlvr1 의 agent 는 전부 배정 표에 있어 strict 검사도 통과한다. 판정기는 기준 ⑬ 으로 사후에 잡는다 |
+| teacher 변환 캐시 (`$NRL_ROOT/mcore_ckpt/model_<경로>`) 가 없거나 HF safetensors 보다 새것 | 캐시 키는 경로 문자열뿐이다. 학생 · self teacher · vLLM 이 같은 캐시를 읽어 셋이 함께 틀리면 KL 도 잡음 기준도 통과한다 (12-14: MOPD1 120 만 캐시 있음 12-11 20:14 > HF 11-11, 나머지 셋 없음 → 변환 3 회). **스모크와 본 런 사이에 `hf_s2/hf_step_00090` 을 같은 경로로 다시 반출하지 않는다.** 본 런 기동 전에 다시 본다 |
+| `results/alpha/mopd2/` 에 체크포인트가 없고 본 런은 `CKPT=…/mopd2/ckpt_<tag>` 를 명시 | 같은 `CKPT` 로 다시 띄우면 최신 step 에서 재개한다 (G7) |
+| 코드 sandbox 대조 (`tools/sandbox/sandbox_controls.py`) PASS | ns_tools 행의 도구 실행. 판정기의 ⑨ 는 workplace · IPI 만 본다 |
+| 본 런 명령에 `env.should_log_nemo_gym_responses=false` | 없으면 step 덤프가 없어 `--mode ms2` 판정을 못 한다 |
+| 본 런의 W&B: `++logger.wandb.step_offset=120` | 시작 가중치가 MOPD1 `s3` step 120 이다 (레시피 규약). `mopd1_s3` 이력은 W&B 에 없어 복사하지 못한다 (`teacher_mixed` 와 같은 처리) |
 
 ```bash
+# EXTRA_ENV: 적재 줄 dedup 허용은 필수 (기준 ③). UV_OFFLINE=1 은 넣지 않는다 — 새 환경 넷이 함께 뜬 최근 기동 (teacher_mixed s1 · s2, 12-12 · 12-13) 이 온라인이었다.
+#   기동 1 분 안에 uv 가 외부 504 로 죽으면 (함정 표 11-09) UV_OFFLINE=1 을 더해 다시 띄운다 — 재기동은 승인 대상이다.
 RECIPE=examples/configs/alpha/mopd2_alpha.yaml DATA=<mopd_blends>/mopd2_smoke_v1.jsonl VAL=<mopd_blends>/mopd2_smoke_v1_val.jsonl WANDB=0 \
-EXTRA_ENV="UV_OFFLINE=1 RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.loaded.checkpoint" examples/configs/alpha/runs/launch.sh mopd2 <새 tag> \
+EXTRA_ENV="RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.loaded.checkpoint" examples/configs/alpha/runs/launch.sh mopd2 <새 tag> \
   grpo.max_num_steps=3 grpo.num_prompts_per_step=64 checkpointing.enabled=false env.should_log_nemo_gym_responses=false
 # step 1 중 (teacher 액터가 살아 있을 때) — 배치 판정과 teacher 액터 저장
 $NRL_ROOT/clean_run.sh /usr/bin/env RAY_ADDRESS=main1:6379 $NRL_ROOT/venv-driver/bin/python -I examples/configs/alpha/runs/check_placement.py \
@@ -1282,11 +1295,32 @@ $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alph
 | ⑨ | 도구 실행 | workplace · IPI 각각 행 ≥ 8 · 도구 응답이 있는 행 ≥ 80% · 오류 응답 (`Error executing tool` · `Unknown tool`) ≤ 10% | 학생 (MOPD1 120) 실측 — workplace 96.8% (2,180 롤아웃) · IPI 99.9 ~ 100% (2,048 × 3), 오류 0 건 | FAIL |
 | ⑩ | 긴 행 (ms1 만) | 총 길이 ≥ 48,000 인 행이 self 슬롯에 있고 행마다 잡음 기준 (평균 · 평균 \|차이\| · clip 0 · 비 0) · teacher GPU 최대 메모리 < 76 GB | MS1 ⑤ · 검토 H1 | FAIL |
 | ⑪ | 정합 | gen KL step 마다 < 0.002 · OOM · teacher 크래시 없음 | R1 · MS2 ⑤ | FAIL |
-| ⑫ | 기록만 | agent 별 평균 차이 · 평균 \|차이\| · 최대 생성 구간 수 (판정기 `agents`) · is_oob_ratio · teacher_logprob_time · 학생 logprob 패스 · step 시간 · teacher 초기화 시간 · 호스트 RAM 최대 · 구조화 출력 v4 보상 | — | — |
+| ⑫ | 기록만 | agent 별 평균 차이 · 평균 \|차이\| · 최대 생성 구간 수 · 최대 총 길이 · 최대 생성 구간 길이 (IPI 행은 `max_output_tokens` 4,096) · +clip 토큰 수 (판정기 `agents`) · is_oob_ratio · teacher_logprob_time · 학생 logprob 패스 · step 시간 · teacher 초기화 시간 · 호스트 RAM 최대 · 구조화 출력 v4 보상 | — | — |
+| ⑬ | 런이 읽은 데이터 | 드라이버 로그 "Final config" 의 학습 `data_path` = routing 파일의 짝 블렌드 (`<blend>.routing.yaml` ↔ `<blend>.jsonl`). 줄을 못 읽어도 FAIL | 검토 1 단계 D1 · 실제 로그 대조 (`mopd1/s3.log`: 맞는 경로 PASS · 다른 경로 FAIL) | FAIL |
+| ⑭ | teacher 점수의 정렬 · 패딩 | clip 되지 않은 생성 토큰에서 복원한 teacher logprob (차이 + 학생 logprob) > 0.001 인 토큰 0 · 생성 토큰이 아닌 자리의 0 아닌 차이 0 · "teacher logprob 이 정확히 0 인데 학생은 불확실 (prev < −0.01)" 토큰이 한 행에서 연속 3 개 미만 · 전체 비율 ≤ 1e-4 | `grpo._pad_teacher_logprobs` 가 짧은 teacher 점수를 0 으로 채운다 (검토 1 단계). 실측 `mopd1/s3` step 1 ~ 3 (12,543,127 토큰): 양수 0 · 손실 밖 0 · 0 · 불확실 11 (8.8e-7) · 연속 최장 1. `ms1b`: 0 | FAIL |
+| ⑮ | agent 단위 오배정 | 생성 토큰 ≥ 250 인 agent 마다 — self 슬롯 agent 는 평균 \|차이\| ≤ max(0.05, 3 × 그 agent 의 평균 \|학생 − 롤아웃\|). 실제 슬롯 agent 가 그 한도 이하이면 증거 부족 | 슬롯 평균은 행이 적은 agent 의 오배정을 묻는다 (검토 1 단계). 실측: 학생 가중치 teacher (`ms1b`) agent 19 종 0.018 ~ 0.053 전부 한도 안, 실제 teacher (`mopd1/s3`) agent 26 종 0.135 ~ 0.644 전부 한도 밖 | self 쪽 FAIL · 실제 쪽 증거 부족 (보고) |
+| ⑯ | 보상 | 0 이 아닌 보상은 구조화 출력 v4 행에만 | `skip_verification` 이 듣지 않으면 채점 서버 · judge 가 돈다. MOPD1 덤프 1,536 행 전부 0 | FAIL |
+| ⑰ | agent 별 마스킹 | agent 마다 sample_loss_mask 0 행이 2 개 이상이면서 그 agent 행의 10% 초과면 FAIL | ⑦ 의 전체 1% 는 행이 적은 환경 하나가 통째로 빠져도 통과한다 | FAIL |
+| ⑱ | 배치 재시도 | 드라이버 로그의 `batch did not complete prompt groups` 줄 0 | 함정 표 11-27 — 롤아웃이 비면 오류 없이 배치가 다시 돈다. 앞선 런 넷 (`mopd1/s3` · `ms1b` · `teacher_mixed/s2` · `teacher_workplace/s1`) 0 줄 | FAIL |
+| ⑲ | 학생 · General 가중치가 MOPD1 끝과 같은가 | instruction_following 행의 평균 \|차이\| 가 참조 띠 안 — ms1 [0.149, 0.247] (15 행) · ms2 [0.187, 0.214] (약 230 행) | 학생 · General teacher 는 MOPD1 끝과 같은 가중치다. `mopd1/s3` step 118 ~ 120 의 IF 222 행 (풀 평균 0.2002, step 별 0.2007 · 0.1999 · 0.2000) 을 n 행씩 20,000 번 재표집한 0.5 ~ 99.5%. 실제 대조: step 1 ~ 3 (학생 = MOPD1 시작 가중치) 0.364 는 띠 밖, step 118 ~ 120 은 띠 안 | 증거 부족 (보고) |
 
 본 런에서 FAIL 을 멈춤 조건으로 쓰려면 기동 승인 때 그 조건을 승인받는다 (함정 표 11-29). 승인이 없으면 보고만 한다.
 
-**음성 대조 (CPU, 2026-12-14).** `tools/mopd2_smoke_selftest.py` — 실제 덤프 형식 (배치 차원 1 · 패딩) 의 합성 덤프와 합성 드라이버 로그를 실제 판정과 같은 명령 (`judge_mopd2_smoke.build_args`) 으로 돌려 종료 코드와 FAIL 줄의 사유를 대조한다. **34/34 기대대로**: 정상 2 (ms1 · ms2) PASS · self 슬롯 편향 · 잡음 과다 FAIL · 혼합 teacher 가 학생 수준 (신원 정상) → 증거 부족 · 혼합 teacher 가 학생 경로 적재 FAIL · 균등 분포 teacher FAIL · teacher 뒤바뀜 · 다른 경로 · 경로 둘 · 적재 줄 없음 · 액터 셋 FAIL · 레시피가 calendar 를 self 로 보냄 · 레시피에 workplace 없음 · 설정 줄 없음 FAIL · 레시피에 블렌드 밖 agent 추가 PASS · 신원 인자 없음 · 하나만 FAIL · `--no-identity` PASS · 모르는 agent · 단일 턴 agent 두 번 생성 · 마스킹된 행의 두 번 생성 · workplace 7 스텝 · workplace · IPI 도구 미실행 · 도구 응답 전부 오류 · workplace 행 부족 · 생성 토큰 부족 · 토크나이저 없음 · 실제 슬롯 누락 · 모르는 agent 의 상한 · 긴 행 없음 · 긴 행 teacher 0 · 마스킹 2% FAIL. **회귀**: 고친 판정기에 `mopd1/s3` 의 MS2 기록 호출을 그대로 주면 rc 0 PASS 이고 슬롯 수치가 고치기 전 판정기 · `s3_ms2.txt` 와 같다 (런 라우팅 26 agent 일치). **실제 덤프 양성 대조**: 같은 덤프에 턴 상한 1 을 걸면 가드가 없던 MOPD1 의 재호출 5 행 (4 agent) 을 FAIL 로 잡는다.
+**음성 대조 (CPU, 2026-12-14).** `tools/mopd2_smoke_selftest.py` — 실제 덤프 형식 (배치 차원 1 · 패딩) 의 합성 덤프와 합성 드라이버 로그를 실제 판정과 같은 명령 (`judge_mopd2_smoke.build_args`) 으로 돌려 종료 코드와 FAIL 줄의 사유를 대조한다. 합성 teacher 점수는 물리적으로 가능한 값만 만든다 (teacher logprob ≤ 0). **47/47 기대대로.**
+- 첫 판 34 건: 정상 2 (ms1 · ms2) PASS · self 슬롯 편향 · 잡음 과다 FAIL · 혼합 teacher 가 학생 수준 (신원 정상) → 증거 부족 · 혼합 teacher 가 학생 경로 적재 FAIL · 균등 분포 teacher FAIL · teacher 뒤바뀜 · 다른 경로 · 경로 둘 · 적재 줄 없음 · 액터 셋 FAIL · 레시피가 calendar 를 self 로 보냄 · 레시피에 workplace 없음 · 설정 줄 없음 FAIL · 레시피에 블렌드 밖 agent 추가 PASS · 신원 인자 없음 · 하나만 FAIL · `--no-identity` PASS · 모르는 agent · 단일 턴 agent 두 번 생성 · 마스킹된 행의 두 번 생성 · workplace 7 스텝 · workplace · IPI 도구 미실행 · 도구 응답 전부 오류 · workplace 행 부족 · 생성 토큰 부족 · 토크나이저 없음 · 실제 슬롯 누락 · 모르는 agent 의 상한 · 긴 행 없음 · 긴 행 teacher 0 · 마스킹 2% FAIL.
+- 검토 1 단계 뒤 13 건: teacher 점수 꼬리가 0 (workplace 6 행 · 40 토큰) FAIL · 한 행에서 학생 불확실 3 토큰만 0 FAIL · 같은 꼬리가 2 토큰이면 PASS (검출 한계 — 한계 절) · teacher logprob 양수 FAIL · 생성 토큰 밖의 차이 FAIL · calendar 행에 보상 FAIL · 구조화 출력 v4 보상 PASS · IPI 행만 마스킹 (전체 상한 아래) FAIL · self 슬롯의 ns_tools 를 다른 teacher 가 채점 FAIL · 혼합 슬롯의 IPI 만 학생 수준 → 증거 부족 · 런이 다른 블렌드를 읽음 FAIL · 배치 재시도 줄 FAIL · IF 차이 0.28 (참조 띠 밖) → 증거 부족.
+
+**실제 덤프 대조 (CPU, 2026-12-14).**
+
+| 자료 | 호출 | 결과 |
+|---|---|---|
+| `mopd1/s3` step 1 ~ 3 | 기록된 MS2 호출 + `--expect-data mopd1_v1.jsonl` | rc 0 PASS. 슬롯 수치가 고치기 전 판정기와 같다 (차이 0). 런 라우팅 26 agent 일치 · 데이터 경로 일치 · 재시도 줄 0 · teacher logprob 양수 0 · 손실 밖 차이 0 · 0 연속 최장 1 · 보상 행 0 |
+| 같은 덤프 | 턴 상한 1 (ns_tools 50) | rc 1 — 4 agent 5 행 (11-10 의 `</think>` 재호출, 가드 전 레시피) |
+| 같은 덤프 | `--expect-data mopd2_v1.jsonl` | rc 1 — 데이터 경로 불일치 |
+| 같은 덤프 | 참조 띠 ms2 | rc 2 — IF 0.364 가 띠 밖 (학생이 MOPD1 시작 가중치였던 시점) |
+| `mopd1/s3` step 118 ~ 120 | 참조 띠 ms2 | rc 0 |
+| `mopd1/ms1b` step 1 ~ 3 (teacher 셋 = 학생 가중치) | 그 셋을 잡음 슬롯으로 | rc 0 PASS — agent 19 종이 ⑮ 한도 안 |
+| 같은 덤프 | 그 셋을 실제 슬롯으로 | rc 2 — 슬롯 셋과 agent 19 종 전부 증거 부족 |
 
 **한계.**
 - self 슬롯의 잡음 바닥은 STEM · 코드 · 수학 · 도구 행에서 나온다. General · calendar · workplace 행의 잡음 크기는 다를 수 있다 (미측정). 그래서 ⑥ 은 멈춤이 아니라 보고다.
@@ -1294,9 +1328,16 @@ $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alph
 - 판정기는 기동 환경변수를 확인하지 못한다. `RAY_DEDUP_LOGS_ALLOW_REGEX` 가 빠지면 적재 줄이 묶여 ③ 이 거짓 FAIL 쪽으로 간다 → 판정 기록에 `runs.log` 의 `extra_env=` 줄을 인용한다.
 - ⑨ 의 오류 판별은 접두 문자열 둘이다. 다른 문구의 실패는 세지 못하고, 도구 응답의 내용이 맞는지는 보지 않는다.
 - `skip_verification` 이라 보상은 0 이다 (구조화 출력 v4 만 실제 보상 — `non_executing_simple_agent` 가 이 키를 읽지 않는다). 이 게이트는 채점을 검증하지 않는다. OPD 손실은 보상을 쓰지 않는다.
-- 긴 행 탐침은 57K 토큰으로 시퀀스 상한 65,536 보다 짧다 — MS1 과 같은 외삽 (63.6 GB < 76) 에 기댄다.
+- 긴 행 탐침은 57K 토큰으로 시퀀스 상한 65,536 보다 짧다 — MS1 과 같은 외삽 (63.6 GB < 76) 에 기댄다. 탐침은 self 슬롯의 단일 턴 행이다. workplace teacher 의 다중 턴 긴 행은 스모크에 없다 (workplace 프롬프트 최대는 `RL_DATA.md` §9.4) — 본 런의 teacher GPU 메모리 표본으로 본다.
+- ⑭ 의 0 채움 검출은 학생이 불확실한 토큰에 기댄다. 채워진 꼬리가 학생 확신 토큰뿐이거나 불확실 토큰이 3 개 미만이면 지나간다. 학생 logprob < −5 인 자리는 +clip 으로 찍혀 복원할 수 없다 (연속을 끊지 않고 수만 기록).
+- ⑮ 는 생성 토큰 250 미만인 agent 를 판정하지 않는다. 스모크에는 한 행짜리 agent 가 여덟 있다 (General 계열) — 그 agent 의 오배정은 ③ (나) 의 라우팅 대조에만 기댄다.
+- ⑲ 의 띠는 MOPD2 블렌드의 IF 행이 MOPD1 과 같은 풀에서 왔다는 전제다. 띠 폭 (스모크 ± 25%) 안의 작은 가중치 차이는 가리지 못한다. 변환 캐시가 낡았는지는 기동 전 점검이 1 차 방어다.
+- ⑬ ③ (나) 는 드라이버 로그의 "Final config" 출력 형식에 기댄다. 형식이 바뀌면 FAIL 로 드러난다 (조용히 통과하지 않는다).
+- 판정기는 변환 캐시 · `CKPT` · sandbox 상태를 보지 않는다 — 위 "기동 전 점검" 표가 맡는다.
 
-**적대적 검토.** (검토 뒤 기록)
+**적대적 검토 (Opus xhigh, 읽기 전용, 두 단계 블라인드).**
+- **1 단계 (2026-12-14 16:3x, 게이트 정의를 보지 않고 "잡아야 할 고장" 을 세움)**: 12 항목 + 레시피 결함 D1 ~ D5. 그때의 게이트가 못 잡던 것 — launch.sh 기본 `DATA` 로 다른 블렌드 학습 (D1, 높음) · agent 단위 오배정이 슬롯 평균에 묻힘 · teacher 점수의 0 채움 꼬리 · `skip_verification` 미적용 · agent 별 마스킹 · 배치 재시도 · 낡은 변환 캐시. 반영: 기준 ⑬ ~ ⑲ · 기동 전 점검 표 · 레시피 머리말의 실행 명령. 고치지 않은 것: D2 (skip 경로의 workplace · IPI 세션 누수, 추정 1 ~ 4 GB) · D3 (라우팅 지표 미기록) · D4 (레시피 검사기가 `max_steps` 가드를 안 봄 — 결과는 ⑧ 이 잡는다) 는 승인 범위 밖의 코드 변경이라 기동 계획 보고에 적는다. 검증자가 독립으로 확인한 것: 검사기 ERROR 0 · MOPD1 과의 해석 차이가 의도한 곳뿐 · 레시피 라우팅 30 agent = routing 파일 · 가드 일곱의 키.
+- **2 단계 (게이트 정의를 주고 반박)**: 진행 중 — 판정은 여기에 적는다.
 
 ## 커널·데이터 (K·D)
 
