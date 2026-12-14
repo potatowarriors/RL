@@ -1232,6 +1232,72 @@ INPUT=$NRL_ROOT/p0_measure/term_pivot/tc_probe_mixed/input_s2.jsonl B_CK=$PWD/re
 - **원인은 가르지 못한다.** 이 블렌드의 terminal 803 행 중 완료 정답은 3 행뿐이고 반복 · 재실행 · 빈 대기 정답은 뺐다 (`RL_DATA.md` §8.7) — 11-17 teacher 의 기전 (완료 정답 행의 양의 신호) 으로는 설명되지 않는다. terminal 명령 행에서 왔는지 다른 풀 (기동 전 어림으로 남는 그룹의 약 86% 가 calendar · 구조화 출력 · IPI — `RL_DATA.md` §8.7) 에서 왔는지는 미측정이다. 학습한 행 (P 층) 자체에서는 완료 0.3 → 1.2% · 반복 5.1 → 5.7% 로 거의 그대로다.
 - TB-2.1 통과율 · 타임아웃은 미측정이다 (gpu06 접속 필요). 이 크기의 이동이 벤치를 내리는지는 모른다.
 
+### MS1 · MS2 의 MOPD2 적용 (2026-12-14 정의, `RL_PLAN.md` 결정 115, `tools/judge_mopd2_smoke.py`)
+
+**무엇을 지키나.** 실제 레시피 `mopd2_alpha.yaml` 이 (가) teacher 넷 (General 640 · 혼합 `s2` 90 · workplace 114 · 학생 자신 MOPD1 120) 을 각자의 agent 에 붙여 올리고 (나) teacher logprob 이 손상 없이 학생 생성 토큰에 맞춰지며 (다) MOPD 에 처음 들어온 환경 넷 (calendar · 구조화 출력 v4 · IPI · workplace) 이 `skip_verification` 경로에서 턴 상한을 지키고 도구를 실제로 실행하는가. teacher 가 그 도메인에서 학생보다 나은지는 이 게이트가 보지 않는다 — teacher 자신의 평가 기록이 근거다 (혼합: `RL_DATA.md` §8 · 위 "TP1").
+
+**MOPD1 (아래 G 표의 MS1 · MS2 행) 과 다른 점.**
+
+| 항목 | MOPD1 | MOPD2 | 이유 |
+|---|---|---|---|
+| 잡음 슬롯 | SFT 를 경로만 바꾼 링크 셋 (스모크 전용) | 학생 자신 슬롯 (실제 레시피의 teacher) | 시작 체크포인트가 그대로 teacher 다. step 1 은 가중치가 같고 step 2 · 3 은 warmup (lr 1e-7 → 1.07e-6) 두 번 뒤다 — MS1b 의 SFT 슬롯과 같은 조건 |
+| 스모크의 teacher | 실제 teacher 는 하나 (s2r 228) | 넷 모두 실제 | 스모크가 본 런과 같은 teacher 를 올린다 (MS1 검토 M2 의 구멍이 없다) |
+| "실제 ≥ 5 × 잡음" | 있음 | 없음 (`--real-ratio-min 0`) | 혼합 · workplace teacher 는 학생 계열에서 90 · 114 step 만 학습했다. teacher − 학생 차이의 크기는 미측정이다. 대신 신원이 필수이고, 잡음 바닥을 못 넘는 슬롯은 "증거 부족" 으로 보고한다 |
+| 잡음 바닥 | MS1 에서 잰 슬롯별 값 (`--slot-floor`) | 같은 덤프의 self 슬롯 95% 상한 | 같은 런 · 같은 step 의 값이다 (도메인이 다른 한계는 아래) |
+| teacher 신원 | MS2 방식에서만 필수 | 두 방식 모두 필수 + 런이 쓴 라우팅 대조 | 기준 ③ |
+| 턴 상한 · 도구 실행 | 없음 | 있음 | 새 환경 넷 · `max_steps: 1` 가드 일곱 (레시피 머리말 ④) |
+
+**입력.** 스모크 블렌드 `mopd_blends/mopd2_smoke_v1.jsonl` 192 행 + 검증 16 행 (`tools/build_mopd2_smoke_blend.py` — 본 블렌드 `mopd2_v1.jsonl` 에서 몫별 고정 수 190 행, agent 30 종이 모두 한 행 이상, + 렌더 프롬프트 57,261 · 56,836 토큰 swe_pivot 2 행 = teacher 1 장 메모리 탐침, self 슬롯). teacher 별 행: General 44 · 혼합 56 · workplace 24 · self 68. 구조 검사 `verify_rl_blend.py` OK · `check_alpha_recipe.py` ERROR 0 (본 설정 · 스모크 설정).
+
+**실행.** 스모크는 2 노드 16 장 · 저장 끔 · W&B 끔 · 새 tag. 본 런은 덤프를 켠 채 (`env.should_log_nemo_gym_responses=false`) step 1 ~ 3 을 `--mode ms2` 로 판정한다. 기동 전: teacher 변환 캐시가 없거나 HF safetensors 보다 새것인지 본다 (12-14: MOPD1 120 만 캐시 있음 12-11 20:14 > HF 11-11, 나머지 셋 없음 → 변환 3 회).
+
+```bash
+RECIPE=examples/configs/alpha/mopd2_alpha.yaml DATA=<mopd_blends>/mopd2_smoke_v1.jsonl VAL=<mopd_blends>/mopd2_smoke_v1_val.jsonl WANDB=0 \
+EXTRA_ENV="UV_OFFLINE=1 RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.loaded.checkpoint" examples/configs/alpha/runs/launch.sh mopd2 <새 tag> \
+  grpo.max_num_steps=3 grpo.num_prompts_per_step=64 checkpointing.enabled=false env.should_log_nemo_gym_responses=false
+# step 1 중 (teacher 액터가 살아 있을 때) — 배치 판정과 teacher 액터 저장
+$NRL_ROOT/clean_run.sh /usr/bin/env RAY_ADDRESS=main1:6379 $NRL_ROOT/venv-driver/bin/python -I examples/configs/alpha/runs/check_placement.py \
+  --gen-gpus 4 --teachers 4 --actors-out results/alpha/mopd2/<tag>_teacher_actors.json </dev/null
+# 런 동안 — GPU 별 메모리 · 호스트 RAM 표본
+$NRL_ROOT/clean_run.sh /usr/bin/env RAY_ADDRESS=main1:6379 $NRL_ROOT/venv-driver/bin/python -I examples/configs/alpha/runs/sample_gpu_layout.py \
+  --out results/alpha/mopd2/<tag>_layout.jsonl --interval 5 </dev/null
+# 판정 (0 PASS · 1 FAIL · 2 증거 부족). --driver-ip = launch.sh 를 돌린 노드의 IP (세션마다 바뀐다 — `hostname -I`)
+$NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alpha/tools/judge_mopd2_smoke.py --mode ms1 \
+  --routing <mopd_blends>/mopd2_smoke_v1.routing.yaml --driver-log results/alpha/mopd2/<tag>.log \
+  --teacher-actors results/alpha/mopd2/<tag>_teacher_actors.json --driver-ip <IP> 'results/alpha/mopd2/<tag>/exp_*/train_data_step[1-3].jsonl' </dev/null
+```
+
+**기준.** ① ② ⑪ 과 ⑩ 의 메모리는 로그 · 표본에서 읽고, 나머지는 판정기가 낸다.
+
+| # | 무엇 | 기준 | 출처 | 걸리면 |
+|---|---|---|---|---|
+| ① | 완료 | 3 step · "Async GRPO training complete!" · rc 0 · `policy_nodes:2 + … + opd_teacher_nodes:4 = total_nodes:6` · teacher 예약 줄 4 | MS1 ① | FAIL |
+| ② | 배치 | `check_placement.py` rc 0 — 학습 한 노드 8 장, 생성 4 장과 teacher 4 × 1 장이 다른 노드 | MS1 ② · MS2 ① | FAIL |
+| ③ | teacher 신원 | (가) teacher 액터 넷의 (노드, pid) 를 드라이버 로그의 적재 줄과 맞춰, 액터마다 적재 경로 집합 = {routing 경로} (나) 드라이버 로그 "Final config" 의 `teacher_model_by_agent_name` 이 판정에 쓴 routing 과 agent 마다 같다 | MS2 ② · (나) 는 신규 — 경로 집합이 같으면 (가) 는 agent 가 다른 teacher 로 가도 통과한다 | FAIL (증거 부족도 FAIL) |
+| ④ | self 슬롯 = 잡음 | \|평균 차이\| ≤ 0.01 nats/토큰 · 평균 \|차이\| ≤ max(0.05, 3 × 평균 \|학생 − 롤아웃\|) | MS1 ③ (MS1b 실측 0.030 ~ 0.040) | FAIL |
+| ⑤ | 실제 슬롯 셋의 teacher 손상 | 학생 확신 토큰 (prev ≥ −0.01) 중 차이 < −1 인 비율 ≤ 5% · clip 경계 비율 ≤ 50% · 슬롯마다 생성 토큰 ≥ 2,000 | MS2 ③ ④ (`mopd1/s3` 실측 0.08 ~ 0.28% · 0.16 ~ 0.76%, 균등 분포 teacher ≈ 100%) | FAIL |
+| ⑥ | 실제 슬롯이 잡음과 구분되는가 | 슬롯 평균 \|차이\| 의 부트스트랩 95% 하한 > self 슬롯 95% 상한 | MS2 "증거 부족" | 증거 부족 — 멈추지 않고 보고 |
+| ⑦ | 형식 | routing 에 없는 agent 0 · routing 슬롯이 전부 `--noise-slot` · `--real-slot` 에 있음 · sample_loss_mask 0 행 ≤ 1% | MS2 ④ | FAIL |
+| ⑧ | 턴 상한 | 행마다 생성 구간 수 ≤ 상한 — 기본 1 · ns_tools 50 · IPI 5 · workplace 6. 마스킹된 행도 센다 | 레시피 가드 · Gym 설정의 `max_steps` (함정 표 11-14) | FAIL |
+| ⑨ | 도구 실행 | workplace · IPI 각각 행 ≥ 8 · 도구 응답이 있는 행 ≥ 80% · 오류 응답 (`Error executing tool` · `Unknown tool`) ≤ 10% | 학생 (MOPD1 120) 실측 — workplace 96.8% (2,180 롤아웃) · IPI 99.9 ~ 100% (2,048 × 3), 오류 0 건 | FAIL |
+| ⑩ | 긴 행 (ms1 만) | 총 길이 ≥ 48,000 인 행이 self 슬롯에 있고 행마다 잡음 기준 (평균 · 평균 \|차이\| · clip 0 · 비 0) · teacher GPU 최대 메모리 < 76 GB | MS1 ⑤ · 검토 H1 | FAIL |
+| ⑪ | 정합 | gen KL step 마다 < 0.002 · OOM · teacher 크래시 없음 | R1 · MS2 ⑤ | FAIL |
+| ⑫ | 기록만 | agent 별 평균 차이 · 평균 \|차이\| · 최대 생성 구간 수 (판정기 `agents`) · is_oob_ratio · teacher_logprob_time · 학생 logprob 패스 · step 시간 · teacher 초기화 시간 · 호스트 RAM 최대 · 구조화 출력 v4 보상 | — | — |
+
+본 런에서 FAIL 을 멈춤 조건으로 쓰려면 기동 승인 때 그 조건을 승인받는다 (함정 표 11-29). 승인이 없으면 보고만 한다.
+
+**음성 대조 (CPU, 2026-12-14).** `tools/mopd2_smoke_selftest.py` — 실제 덤프 형식 (배치 차원 1 · 패딩) 의 합성 덤프와 합성 드라이버 로그를 실제 판정과 같은 명령 (`judge_mopd2_smoke.build_args`) 으로 돌려 종료 코드와 FAIL 줄의 사유를 대조한다. **34/34 기대대로**: 정상 2 (ms1 · ms2) PASS · self 슬롯 편향 · 잡음 과다 FAIL · 혼합 teacher 가 학생 수준 (신원 정상) → 증거 부족 · 혼합 teacher 가 학생 경로 적재 FAIL · 균등 분포 teacher FAIL · teacher 뒤바뀜 · 다른 경로 · 경로 둘 · 적재 줄 없음 · 액터 셋 FAIL · 레시피가 calendar 를 self 로 보냄 · 레시피에 workplace 없음 · 설정 줄 없음 FAIL · 레시피에 블렌드 밖 agent 추가 PASS · 신원 인자 없음 · 하나만 FAIL · `--no-identity` PASS · 모르는 agent · 단일 턴 agent 두 번 생성 · 마스킹된 행의 두 번 생성 · workplace 7 스텝 · workplace · IPI 도구 미실행 · 도구 응답 전부 오류 · workplace 행 부족 · 생성 토큰 부족 · 토크나이저 없음 · 실제 슬롯 누락 · 모르는 agent 의 상한 · 긴 행 없음 · 긴 행 teacher 0 · 마스킹 2% FAIL. **회귀**: 고친 판정기에 `mopd1/s3` 의 MS2 기록 호출을 그대로 주면 rc 0 PASS 이고 슬롯 수치가 고치기 전 판정기 · `s3_ms2.txt` 와 같다 (런 라우팅 26 agent 일치). **실제 덤프 양성 대조**: 같은 덤프에 턴 상한 1 을 걸면 가드가 없던 MOPD1 의 재호출 5 행 (4 agent) 을 FAIL 로 잡는다.
+
+**한계.**
+- self 슬롯의 잡음 바닥은 STEM · 코드 · 수학 · 도구 행에서 나온다. General · calendar · workplace 행의 잡음 크기는 다를 수 있다 (미측정). 그래서 ⑥ 은 멈춤이 아니라 보고다.
+- ④ 는 step 2 · 3 의 학생이 시작점에서 거의 움직이지 않았다는 전제 위에 있다 (warmup). MS1b 가 같은 조건에서 통과했다.
+- 판정기는 기동 환경변수를 확인하지 못한다. `RAY_DEDUP_LOGS_ALLOW_REGEX` 가 빠지면 적재 줄이 묶여 ③ 이 거짓 FAIL 쪽으로 간다 → 판정 기록에 `runs.log` 의 `extra_env=` 줄을 인용한다.
+- ⑨ 의 오류 판별은 접두 문자열 둘이다. 다른 문구의 실패는 세지 못하고, 도구 응답의 내용이 맞는지는 보지 않는다.
+- `skip_verification` 이라 보상은 0 이다 (구조화 출력 v4 만 실제 보상 — `non_executing_simple_agent` 가 이 키를 읽지 않는다). 이 게이트는 채점을 검증하지 않는다. OPD 손실은 보상을 쓰지 않는다.
+- 긴 행 탐침은 57K 토큰으로 시퀀스 상한 65,536 보다 짧다 — MS1 과 같은 외삽 (63.6 GB < 76) 에 기댄다.
+
+**적대적 검토.** (검토 뒤 기록)
+
 ## 커널·데이터 (K·D)
 
 | # | 게이트 | 도구 | 기준 | 결과 |

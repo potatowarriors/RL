@@ -1,0 +1,145 @@
+# MOPD2 — 2 회차 multi-teacher on-policy distillation (RL_PLAN.md 결정 114 · 115, 사용자 승인 2026-12-14 "권고대로 진행해")
+#
+# 학생 = MOPD1 학생 (mopd1/hf/hf_step_00120). 고유 teacher 넷 — GPU 배치는 MOPD1 과 같다 (학습 sub1 8 · 생성 main1 4 · teacher main1 4 × 1장):
+#   general    teacher_general/hf/hf_step_00640      IF · 형식 · 안전 · GenRM. 학생이 아직 아래다 (IFEval −4.5 · IFBench −6.4 pt) — 1 차 teacher 를 다시 쓴다
+#   mixed      teacher_mixed/hf_s2/hf_step_00090     calendar · 구조화 출력 v4 · IPI (결정 114). terminal 행은 블렌드에 없다
+#   workplace  teacher_workplace/hf/hf_step_00114    workplace_assistant (다중 턴 — 도구를 실제로 실행한다, 최대 6 스텝)
+#   self       mopd1/hf/hf_step_00120                STEM · 코드 · 수학 · 도구 단일 스텝 — 학생의 시작점을 teacher 로 둬 그 도메인을 묶는다
+#                                                    (Ultra 공개 MOPD 의 `_teachers.general` = 학생 자신, 블렌드의 19.8%). 학생은 STEM teacher 를 넘었고
+#                                                    Code·Math teacher 와 구분되지 않는다 (결정 59 (3) · 115)
+# 근거 · 프론티어 비교: docs/RL_DATA.md §9 · docs/FRONTIER.md "단계 설계 · teacher · 증류" 2026-12-14 두 행.
+#
+# 손실 · 옵티마이저 · 배치 · 길이 · 생성 상한은 MOPD1 (부모) 그대로다 — 512 × 1 · 120 step · lr 3e-6 warmup 3 · 시퀀스 평균 손실 · icepop [0.5, 2] ·
+# 이점 clip ±5 · 시퀀스 65,536 · 생성 32,768 · skip_verification. 부모와 다른 것은 아래 다섯 가지뿐이다:
+#   ① 학생 · teacher 경로와 teacher 배정 표  ② 블렌드 (tools/build_mopd2_blend.py → mopd_blends/mopd2_v1.jsonl, 61,440 행)
+#   ③ 새 환경 넷 (calendar · structured_outputs_v4 · indirect_prompt_injection · workplace_assistant)
+#   ④ 상한이 없는 simple_agent 일곱에 max_steps 1 (KNOWN_ISSUES 11-14 의 규칙 — MOPD1 레시피는 그 전에 쓰였다. `</think>` 를 닫지 않은 응답 뒤의
+#      상한 없는 재호출을 막는다. MOPD1 에서는 Code·Math 행이 이 재호출로 두 턴째를 만들었다 — KNOWN_ISSUES 11-10)
+#   ⑤ structured_outputs_v4 는 non_executing_simple_agent 라 skip_verification 을 읽지 않는다 — 그 행만 코드 채점 보상이 찍힌다 (loss 와 무관, judge 없음)
+#
+# 실행: RECIPE=examples/configs/alpha/mopd2_alpha.yaml examples/configs/alpha/runs/launch.sh mopd2 <tag>
+defaults: mopd1_alpha.yaml
+
+checkpointing:
+  checkpoint_dir: "results/alpha_mopd2"
+
+policy:
+  model_name: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/mopd1/hf/hf_step_00120   # 결정 59 · 115 — MOPD1 학생
+
+data:
+  train:
+    data_path: /home/work/Datasets/LL_datasets/posttraining/RL/alpha_blends/mopd_blends/mopd2_v1.jsonl
+  validation:
+    data_path: /home/work/Datasets/LL_datasets/posttraining/RL/alpha_blends/mopd_blends/mopd2_v1_val.jsonl
+
+# teacher 경로 (결정 114 · 115). _override_ 로 부모의 별칭 (stem · codemath · tool) 을 남기지 않는다
+_teachers:
+  _override_: true
+  general: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/teacher_general/hf/hf_step_00640
+  mixed: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/teacher_mixed/hf_s2/hf_step_00090
+  workplace: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/teacher_workplace/hf/hf_step_00114
+  self: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/mopd1/hf/hf_step_00120
+
+on_policy_distillation:
+  _override_: true                      # 부모의 배정 표와 섞이지 않게 통째로 바꾼다
+  enabled: true
+  strict_agent_name_match: true         # 매핑 없는 agent 가 조용히 기본 teacher 로 가지 않게 (opd.py:154-184)
+  deduplicate_shared_teacher_checkpoints: true
+  teacher_model_by_agent_name:          # build_mopd2_blend.py 의 mopd2_v1.routing.yaml 과 같아야 한다 (검사기 확인)
+    # General 640
+    instruction_following_simple_agent: ${_teachers.general}
+    structured_outputs_simple_agent: ${_teachers.general}
+    structured_outputs_v3_simple_agent: ${_teachers.general}
+    citation_format_simple_agent: ${_teachers.general}
+    freeform_formatting_simple_agent: ${_teachers.general}
+    genrm_simple_agent: ${_teachers.general}
+    genrm_simple_agent_reasoning_off: ${_teachers.general}
+    multichallenge_simple_agent: ${_teachers.general}
+    inverse_if_simple_agent: ${_teachers.general}
+    abstention_simple_agent: ${_teachers.general}
+    jailbreak_detection_simple_agent: ${_teachers.general}
+    jailbreak_refusal_with_explanation: ${_teachers.general}
+    jailbreak_hard_refusal_with_helplines: ${_teachers.general}
+    jailbreak_engagement_with_disclaimer: ${_teachers.general}
+    jailbreak_hard_refusal_no_redirection: ${_teachers.general}
+    over_refusal_detection_simple_agent: ${_teachers.general}
+    # 혼합 블렌드 teacher (s2 step 90)
+    calendar_simple_agent: ${_teachers.mixed}
+    structured_outputs_v4_simple_agent: ${_teachers.mixed}
+    indirect_prompt_injection_simple_agent: ${_teachers.mixed}
+    # 실행형 도구 teacher
+    workplace_assistant_simple_agent: ${_teachers.workplace}
+    # 학생 자신 (시작점) — STEM · 코드 · 수학 · 도구 단일 스텝
+    mcqa_simple_agent: ${_teachers.self}
+    equivalence_llm_judge_simple_agent: ${_teachers.self}
+    reasoning_gym_simple_agent: ${_teachers.self}
+    ns_tools_simple_agent: ${_teachers.self}
+    rdkit_chemistry_agent: ${_teachers.self}
+    code_gen_simple_agent: ${_teachers.self}
+    math_with_judge_simple_agent: ${_teachers.self}
+    single_step_tool_use_with_argument_comparison_agent: ${_teachers.self}
+    swe_pivot_single_step_tool_use_with_argument_comparison_agent: ${_teachers.self}
+    toolcall_schema_single_step_tool_use_with_argument_comparison_agent: ${_teachers.self}
+  non_colocated_teachers:
+    enabled: true
+    default_teacher_cfg:                # teacher 1개 = GPU 1장 (TP1 — GDN, EP1, CP1). 부모와 같다
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 1
+      num_nodes: 1
+      gpus_per_node: 1
+      precision: bf16
+      micro_batch_size: 1
+
+env:                                    # _override_ 없음 — 부모 (MOPD1) 의 env 에 합친다. 목록 (config_paths) 은 통째로 바뀌므로 전부 다시 적는다
+  nemo_gym:
+    config_paths:                       # 부모의 목록 + 새 환경 넷. NEMO_GYM_EXTRA_ROOTS=<NeMo-RL>/examples/configs/alpha/gym_plugins
+      - responses_api_models/alpha_vllm_model/configs/alpha_vllm_model_for_training.yaml
+      # General (teacher_general_alpha.yaml)
+      - responses_api_models/alpha_genrm_model/configs/alpha_genrm_compare.yaml
+      - resources_servers/instruction_following/configs/instruction_following.yaml
+      - resources_servers/structured_outputs/configs/structured_outputs_json_yaml_xml_v1.yaml
+      - resources_servers/structured_outputs/configs/structured_outputs_v3.yaml
+      - resources_servers/format_verification/configs/citation_format.yaml
+      - resources_servers/format_verification/configs/freeform_formatting.yaml
+      - resources_servers/multichallenge/configs/multichallenge_nrl.yaml
+      - resources_servers/inverse_if/configs/inverse_if.yaml
+      - resources_servers/abstention/configs/abstention.yaml
+      - resources_servers/jailbreak_detection/configs/jailbreak_detection_nemotron_combined_reward_tp8.yaml
+      - configs/over_refusal_detection_alpha.yaml
+      # STEM (teacher_stem_alpha.yaml)
+      - resources_servers/mcqa/configs/mcqa.yaml
+      - resources_servers/reasoning_gym/configs/reasoning_gym.yaml
+      - resources_servers/rdkit_chemistry/configs/rdkit_chemistry.yaml
+      - resources_servers/equivalence_llm_judge/configs/equivalence_llm_judge.yaml
+      - resources_servers/ns_tools/configs/ns_tools.yaml
+      # Code·Math (teacher_codemath_alpha.yaml) — math_with_judge 는 STEM 과 같은 서버
+      - resources_servers/code_gen/configs/code_gen.yaml
+      - resources_servers/math_with_judge/configs/math_with_judge.yaml
+      # 도구 단일 스텝 (teacher_tool_alpha.yaml)
+      - resources_servers/single_step_tool_use_with_argument_comparison/configs/single_step_tool_use_with_argument_comparison.yaml
+      - resources_servers/single_step_tool_use_with_argument_comparison/configs/swe_pivot_single_step_tool_use_with_argument_comparison.yaml
+      - resources_servers/single_step_tool_use_with_argument_comparison/configs/toolcall_schema_single_step_tool_use_with_argument_comparison.yaml
+      # 혼합 블렌드 teacher 의 환경 (teacher_mixed_alpha.yaml) — judge 없음
+      - resources_servers/calendar/configs/calendar.yaml
+      - resources_servers/structured_outputs/configs/structured_outputs_v4.yaml          # 서버는 v1 · v3 과 같은 structured_outputs
+      - resources_servers/indirect_prompt_injection/configs/indirect_prompt_injection.yaml   # agent max_steps 5 (설정 그대로)
+      # 실행형 도구 (teacher_workplace_alpha.yaml) — agent max_steps 6 (설정 그대로), 세션별 DB 에서 도구를 실제로 실행한다
+      - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
+    ns_tools:
+      resources_servers:
+        ns_tools:
+          sandbox_host: main1           # 세션 안 코드 sandbox (tools/sandbox/run_sandbox.sh, RL_DATA.md §8.4) — 부모 주석의 gpu06 터널 자리에 로컬 서버가 있다
+          sandbox_port: "6000"
+    # ④ 상한 없는 simple_agent 에 max_steps 1 (부모는 General 의 16 개만 건다)
+    mcqa_simple_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+    equivalence_llm_judge_simple_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+    reasoning_gym_simple_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+    rdkit_chemistry_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+    code_gen_simple_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+    math_with_judge_simple_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+    calendar_simple_agent: {responses_api_agents: {simple_agent: {max_steps: 1}}}
+
+logger:
+  log_dir: "logs/alpha_mopd2"

@@ -26,12 +26,23 @@ prev_logprobs 는 학습 엔진의 학생 logprob, generation_logprobs 는 vLLM 
     `RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.loaded.checkpoint` 로 기동한 런이어야 한다 — 경로에 숫자가 있으면 적재 줄끼리 같은 줄로 묶인다 (검토 4차 M1). 로그 접두 pid 와 상태 API pid 는 같은 값이다 (두 노드 실측 2026-11-09).
   종료 코드 2 (증거 부족) 는 실제 슬롯의 잡음 바닥 판정에만 쓴다 — 멈추지 않고 보고한다.
 
+MOPD2 (RL_PLAN.md 결정 115, GATES.md "MS1 · MS2 의 MOPD2 적용") 에서 더한 것:
+  - 신원 검사는 방식과 무관하게 필수다 — --driver-log · --teacher-actors 가 없으면 FAIL, --no-identity 로만 끈다. MOPD2 는 teacher 하나가 학생의 시작
+    체크포인트 (routing 경로 = 학생 경로) 라 잡음 슬롯이 있는 호출에서도 실제 teacher 가 학생 경로를 올렸는지를 로그로 갈라야 한다.
+  - --turn-cap agent=N · --default-turn-cap N: 행마다 생성 구간 (token_loss_mask 의 0→1 전이 = 모델 호출) 수가 그 agent 의 상한을 넘으면 FAIL.
+    simple_agent 의 상한 없는 재호출 (KNOWN_ISSUES 11-14) 과 다중 턴 환경의 스텝 상한을 덤프에서 직접 본다. sample_loss_mask 0 행도 센다.
+  - --tool-agent agent=비율 (+ --tokenizer): 그 agent 의 행 중 도구 응답 (<tool_response> 토큰, 생성 구간 2 이상) 이 하나라도 있는 행의 비율이
+    기준 이상이어야 하고, 도구 응답 본문이 오류 문구 (--tool-error-prefix) 로 시작하는 비율이 --tool-error-max 이하여야 한다. skip_verification 은
+    보상을 0 으로 고정하므로 도구가 실제로 실행됐는지는 궤적에서만 보인다. 행이 --tool-min-rows 보다 적으면 판정 불가 = FAIL.
+
   python analyze_mopd_smoke.py <dump>/train_data_step*.jsonl --routing <json|yaml> [--noise-slot 경로 ...] --real-slot 경로 ... \
-      [--slot-floor 경로=값 ...] [--noise-floor 값] [--require-long 0|1] [--driver-log <tag>.log --teacher-actors <actors.json>]
+      [--slot-floor 경로=값 ...] [--noise-floor 값] [--require-long 0|1] [--driver-log <tag>.log --teacher-actors <actors.json>] \
+      [--default-turn-cap 1 --turn-cap agent=N ...] [--tool-agent agent=비율 ... --tokenizer <hf 경로>]
 종료 코드: 0 PASS · 1 FAIL · 2 증거 부족.
 """
 
 import argparse
+import ast
 import collections
 import glob
 import json
@@ -58,6 +69,30 @@ def agent_name(row):
 
 def un(v):
     return v[0] if isinstance(v, list) and len(v) == 1 and isinstance(v[0], list) else v
+
+
+def gen_runs(mask):
+    """token_loss_mask 의 0→1 전이 수 = 이 샘플에서 모델이 생성한 턴 수."""
+    runs, prev = 0, 0
+    for m in mask:
+        if m and not prev:
+            runs += 1
+        prev = m
+    return runs
+
+
+def tool_segments(ids, open_id, close_id):
+    """<tool_response> … </tool_response> 사이 토큰 목록들. 닫히지 않은 마지막 구간은 끝까지."""
+    out, i, n = [], 0, len(ids)
+    while i < n:
+        if ids[i] == open_id:
+            j = i + 1
+            while j < n and ids[j] != close_id:
+                j += 1
+            out.append(ids[i + 1:j])
+            i = j
+        i += 1
+    return out
 
 
 def teacher_identity(log_path, routing, actors_path, driver_ip):
@@ -102,6 +137,33 @@ def teacher_identity(log_path, routing, actors_path, driver_ip):
     return True, detail
 
 
+def run_routing(log_path):
+    """런이 실제로 쓴 agent → teacher 경로. 드라이버 로그의 "Final config" (MasterConfig repr) 에서 읽는다. 못 읽으면 None.
+
+    판정은 --routing 파일로 행을 슬롯에 나눈다. 레시피의 라우팅이 그 파일과 다르면 (예: 한 agent 가 다른 teacher 로 감) 경로 집합이 같아
+    신원 검사는 통과하고, 그 agent 의 행은 엉뚱한 슬롯에 섞여 지나간다 — 그래서 런이 쓴 값과 직접 대조한다.
+    """
+    key = "teacher_model_by_agent_name={"
+    for line in open(log_path, errors="replace"):
+        j = line.find(key)
+        if j < 0:
+            continue
+        k, depth = j + len(key) - 1, 0
+        for e in range(k, len(line)):
+            if line[e] == "{":
+                depth += 1
+            elif line[e] == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        d = ast.literal_eval(line[k:e + 1])
+                    except (ValueError, SyntaxError):
+                        return None
+                    return d if isinstance(d, dict) and d else None
+        return None
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("dumps", nargs="+")
@@ -127,10 +189,27 @@ def main() -> int:
     ap.add_argument("--driver-log")
     ap.add_argument("--teacher-actors", help="check_placement.py --actors-out 가 남긴 JSON")
     ap.add_argument("--driver-ip", default="10.0.37.4", help="로그에서 ip= 가 없는 줄의 노드 (드라이버 노드)")
-    ap.add_argument("--no-identity", action="store_true", help="MS2 방식 (--noise-slot 없음) 에서 신원 검사를 끄는 유일한 방법 (검토 4차 L1)")
+    ap.add_argument("--no-identity", action="store_true", help="신원 검사를 끄는 유일한 방법 (검토 4차 L1 · MOPD2 부터 방식과 무관하게 필수)")
+    ap.add_argument("--default-turn-cap", type=int, default=None, help="--turn-cap 에 없는 agent 의 생성 구간 상한 (없으면 그 agent 는 검사하지 않는다)")
+    ap.add_argument("--turn-cap", action="append", default=[], help="agent=N — 행마다 생성 구간 수 상한")
+    ap.add_argument("--tool-agent", action="append", default=[], help="agent=비율 — 도구 응답이 있는 행의 최소 비율")
+    ap.add_argument("--tool-min-rows", type=int, default=8)
+    ap.add_argument("--tool-error-max", type=float, default=0.10)
+    ap.add_argument("--tool-error-prefix", action="append", default=None, help="도구 응답 오류 문구 접두 (기본: Gym workplace · IPI 서버의 두 문구)")
+    ap.add_argument("--tool-open-id", type=int, default=12, help="<tool_response> 토큰 id")
+    ap.add_argument("--tool-close-id", type=int, default=13, help="</tool_response> 토큰 id")
+    ap.add_argument("--tokenizer", help="도구 응답 본문을 풀 토크나이저 (HF 경로) — --tool-agent 에 필수")
     a = ap.parse_args()
     routing = load_routing(a.routing)
     floors = {k: float(v) for k, v in (x.rsplit("=", 1) for x in a.slot_floor)}
+    turn_caps = {k: int(v) for k, v in (x.rsplit("=", 1) for x in a.turn_cap)}
+    tool_agents = {k: float(v) for k, v in (x.rsplit("=", 1) for x in a.tool_agent)}
+    err_prefixes = tuple(a.tool_error_prefix or ["Error executing tool", "Unknown tool"])
+    tok = None
+    if tool_agents and a.tokenizer:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(a.tokenizer, trust_remote_code=True)  # alpha HF 디렉토리는 자체 코드를 싣는다 — 없으면 stdin 에 묻는다
     files = sorted({f for p in a.dumps for f in glob.glob(p)})
     fails, insufficient = [], []
 
@@ -148,6 +227,14 @@ def main() -> int:
     uncovered = sorted(set(routing.values()) - set(a.noise_slot) - set(a.real_slot))
     if uncovered:
         fail(f"routing 슬롯 {uncovered} 가 --noise-slot · --real-slot 어디에도 없다 — 검사 없이 지나간다")
+    stray = sorted((set(turn_caps) | set(tool_agents)) - set(routing))
+    if stray:
+        fail(f"--turn-cap · --tool-agent 의 agent {stray} 가 routing 에 없다")
+    if tool_agents and tok is None:
+        fail("--tool-agent 는 --tokenizer 가 필요하다 — 도구 응답 본문을 보지 않고 지나간다")
+    env = collections.defaultdict(lambda: {"rows": 0, "runs_sum": 0, "max_runs": 0, "zero_gen_rows": 0, "over_cap": 0,
+                                           "rows_with_tool": 0, "tool_responses": 0, "tool_errors": 0,
+                                           "tokens": 0, "gap_sum": 0.0, "abs_gap_sum": 0.0})
 
     st = collections.defaultdict(collections.Counter)
     sums = collections.defaultdict(lambda: collections.defaultdict(float))
@@ -168,6 +255,24 @@ def main() -> int:
                 if not (len(mask) == len(adv) == len(prev) == len(gen)):
                     raise SystemExit(f"{f}: field lengths differ {len(mask)} {len(adv)} {len(prev)} {len(gen)}")
                 st[slot]["rows"] += 1
+                true_len = d.get("input_lengths")
+                true_len = true_len[0] if isinstance(true_len, list) else true_len
+                ids = un(d["token_ids"])
+                ids = ids[:true_len] if true_len is not None else ids
+                runs = gen_runs(mask[:true_len] if true_len is not None else mask)
+                e = env[ag]
+                e["rows"] += 1
+                e["runs_sum"] += runs
+                e["max_runs"] = max(e["max_runs"], runs)
+                e["zero_gen_rows"] += runs == 0
+                cap = turn_caps.get(ag, a.default_turn_cap)
+                e["over_cap"] += cap is not None and runs > cap
+                if ag in tool_agents:
+                    segs = tool_segments(ids, a.tool_open_id, a.tool_close_id)
+                    e["rows_with_tool"] += bool(segs) and runs >= 2
+                    e["tool_responses"] += len(segs)
+                    if tok is not None:
+                        e["tool_errors"] += sum(tok.decode(sg).strip().startswith(err_prefixes) for sg in segs)
                 slm = d.get("sample_loss_mask", 1.0)
                 slm = slm[0] if isinstance(slm, list) else slm
                 if not slm:
@@ -193,6 +298,9 @@ def main() -> int:
                     if p >= a.confident_lp:
                         conf += 1
                         conf_bad += x < a.confident_bad_gap
+                e["tokens"] += n  # agent 별 차이는 기록만 한다 (슬롯 안 도메인별 분해 — 판정은 슬롯 단위)
+                e["gap_sum"] += s_gap
+                e["abs_gap_sum"] += s_abs
                 sums[slot]["gap"] += s_gap
                 sums[slot]["abs_gap"] += s_abs
                 sums[slot]["abs_roll"] += s_roll
@@ -225,7 +333,12 @@ def main() -> int:
             "mean_abs_rollout": sums[slot]["abs_roll"] / n, "clip_frac": st[slot]["at_clip"] / n,
             "confident_frac": st[slot]["conf"] / n, "confident_bad_frac": st[slot]["conf_bad"] / max(st[slot]["conf"], 1),
             "long": long_rows[slot]}
-    print(json.dumps({"files": len(files), "unknown_agents": dict(unknown), "slots": res}, indent=1))
+    env_out = {ag: {"slot": routing[ag], "rows": e["rows"], "mean_runs": round(e["runs_sum"] / e["rows"], 3), "max_runs": e["max_runs"],
+                    "zero_gen_rows": e["zero_gen_rows"], "over_cap": e["over_cap"], "rows_with_tool": e["rows_with_tool"],
+                    "tool_responses": e["tool_responses"], "tool_errors": e["tool_errors"], "tokens": e["tokens"],
+                    "mean_gap": e["gap_sum"] / e["tokens"] if e["tokens"] else None,
+                    "mean_abs_gap": e["abs_gap_sum"] / e["tokens"] if e["tokens"] else None} for ag, e in sorted(env.items())}
+    print(json.dumps({"files": len(files), "unknown_agents": dict(unknown), "slots": res, "agents": env_out}, indent=1, ensure_ascii=False))
 
     if unknown:
         fail(f"routing 에 없는 agent {dict(unknown)}")
@@ -266,6 +379,21 @@ def main() -> int:
                  f"{a.confident_bad_max} — teacher logprob 손상")
         if r["clip_frac"] > a.real_clip_fail:
             fail(f"실제 슬롯 {real}: clip 경계 비율 {r['clip_frac']:.4f} > {a.real_clip_fail} — teacher logprob 손상")
+    if turn_caps or a.default_turn_cap is not None:
+        for ag, e in sorted(env.items()):
+            cap = turn_caps.get(ag, a.default_turn_cap)
+            if cap is not None and e["over_cap"]:
+                fail(f"agent {ag}: 생성 구간이 상한 {cap} 을 넘는 행 {e['over_cap']}/{e['rows']} (최대 {e['max_runs']}) — max_steps 가드가 듣지 않는다")
+    for ag, need in sorted(tool_agents.items()):
+        e = env.get(ag)
+        if not e or e["rows"] < a.tool_min_rows:
+            fail(f"도구 agent {ag}: 행 {e['rows'] if e else 0} < {a.tool_min_rows} — 판정 불가")
+            continue
+        frac = e["rows_with_tool"] / e["rows"]
+        if frac < need:
+            fail(f"도구 agent {ag}: 도구 응답이 있는 행 {e['rows_with_tool']}/{e['rows']} = {frac:.3f} < {need} — 도구가 실행되지 않는다")
+        if tok is not None and e["tool_responses"] and e["tool_errors"] / e["tool_responses"] > a.tool_error_max:
+            fail(f"도구 agent {ag}: 도구 응답 {e['tool_responses']} 중 오류 {e['tool_errors']} > {a.tool_error_max:.0%} — 환경이 오류만 돌려준다")
     if a.require_long and not any(long_rows[s] for s in a.noise_slot):
         fail(f"잡음 슬롯에 총 길이 ≥ {a.long_min} 인 샘플이 없다 — teacher 메모리 탐침이 실행되지 않았다")
     for slot in a.noise_slot:
@@ -278,20 +406,24 @@ def main() -> int:
             if abs(it["mean_gap"]) > mlim or it["mean_abs_gap"] > lim or it["clip"] or it["nonzero"] == 0:
                 fail(f"긴 샘플 (총 {it['total_len']}, 슬롯 {slot}) 이 잡음 기준을 벗어난다 — 평균 {it['mean_gap']:.4f} (상한 {mlim:.4f}) · "
                      f"평균 |차이| {it['mean_abs_gap']:.4f} (상한 {lim:.4f}) · clip {it['clip']} · 비0 {it['nonzero']}/{it['gen_tokens']}")
-    if not a.noise_slot and not a.no_identity and not (a.driver_log and a.teacher_actors):
-        fail("MS2 방식 (--noise-slot 없음) 은 --driver-log 와 --teacher-actors 가 필요하다 — 끄려면 --no-identity")
-    elif a.driver_log or a.teacher_actors:
-        if not (a.driver_log and a.teacher_actors):
-            fail("teacher 신원은 --driver-log 와 --teacher-actors 가 둘 다 필요하다")
-            ok_id = True
-            detail = {}
-        else:
-            ok_id, detail = teacher_identity(a.driver_log, routing, a.teacher_actors, a.driver_ip)
-            print("teacher identity:", json.dumps(detail, ensure_ascii=False))
+    have_id = bool(a.driver_log and a.teacher_actors)
+    if not have_id and (not a.no_identity or a.driver_log or a.teacher_actors):
+        fail("teacher 신원 검사에는 --driver-log 와 --teacher-actors 가 둘 다 필요하다 — 끄려면 둘 다 빼고 --no-identity")
+    elif have_id:
+        ok_id, detail = teacher_identity(a.driver_log, routing, a.teacher_actors, a.driver_ip)
+        print("teacher identity:", json.dumps(detail, ensure_ascii=False))
         if ok_id is None:
             fail(f"teacher 신원 증거 부족 (멈춘다) — 적재 줄이나 액터를 맞추지 못했다: {detail.get('missing')}")
         elif not ok_id:
             fail(f"teacher 가 routing 과 다른 경로를 로드했다: {detail['mismatch']}")
+        used = run_routing(a.driver_log)
+        if used is None:
+            fail("드라이버 로그에서 런이 쓴 라우팅 (teacher_model_by_agent_name) 을 읽지 못했다 — --routing 이 런의 라우팅과 같은지 확인할 수 없다")
+        else:
+            diff = [(ag, used.get(ag), routing[ag]) for ag in sorted(routing) if used.get(ag) != routing[ag]]
+            print("run routing:", json.dumps({"agents": len(used), "extra_in_run": sorted(set(used) - set(routing)), "differs": diff}, ensure_ascii=False))
+            if diff:
+                fail(f"런이 쓴 라우팅이 --routing 과 다르다 (agent, 런, --routing): {diff[:5]}" + (f" 외 {len(diff) - 5}" if len(diff) > 5 else ""))
     verdict = "FAIL" if fails else "INSUFFICIENT" if insufficient else "PASS"
     print("dump verdict:", verdict)
     return {"PASS": 0, "FAIL": 1, "INSUFFICIENT": 2}[verdict]
