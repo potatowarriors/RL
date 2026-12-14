@@ -67,6 +67,8 @@ MOPD2 (RL_PLAN.md 결정 115, GATES.md "MS1 · MS2 의 MOPD2 적용") 에서 더
   - 음수 보상의 하한 비교는 반올림 전 값으로 한다 — 4 자리 반올림이 하한값 자체 (생성 32,768 토큰의 float32 −0.1184533 → −0.1185) 를 FAIL 로 쳤다.
   - --neg-reward-agent: 음수 보상은 블렌드에 길이 감점 문구가 든 행이 있는 agent 에서만 허용한다 (그 밖의 agent 의 음수는 FAIL).
     mopd1/s3 덤프 120 개 · 61,440 행 전수: 0 이 아닌 보상 5 행, 전부 mcqa · 음수 · 문구 있음, 값은 0.1 × (1 − 마지막 생성 구간 길이/15,000) 과 float32 로 같다.
+    그 런 (커밋 043f3381a) 의 reward_penalties 는 보상을 무조건 0 으로 만들어 음수 한 행 (step 68) 을 지웠다. 지금 코드 (349a516a6) 는 min(r, 0) 이라 음수가 남는다 —
+    잘린 행 (32,768 토큰) 의 하한값도 덤프에 나올 수 있다 (검토 4 단계 O2).
   - 도구 오류 합계에 JSON 이 아닌 본문을 넣는다 (--tool-agent 판정). --tool-fail-max: 오류에 도구가 값으로 돌려준 실패 (tool_soft_failure —
     없는 id · 틀린 필드) 를 더한 비율의 상한. 환경 상태가 비면 모든 호출이 "not found" 를 정상 형식으로 돌려준다.
   - 덤프 디렉토리는 드라이버 로그의 "Using log directory" 와 같아야 한다 — 디렉토리가 하나여도 앞 시도의 덤프일 수 있다 (launch.sh 는 로그를 덮어쓴다).
@@ -250,7 +252,7 @@ def run_lengths(mask):
 
 
 def run_facts(log_path):
-    """드라이버 로그에서 런이 실제로 읽은 학습 데이터 경로 (Final config) · 배치 재시도 줄 수 · 런의 로그 디렉토리 (run_grpo.py 의 "Using log directory")."""
+    """드라이버 로그에서 런이 실제로 읽은 학습 데이터 경로 (Final config) · 배치 재시도 줄 수 · 런의 로그 디렉토리 (launch.sh 가 부르는 examples/nemo_gym/run_grpo_nemo_gym.py:148 의 "Using log directory")."""
     data_path, retries, log_dirs = None, 0, []
     pat = re.compile(r"'train': \[\{'data_path': '([^']+)'")
     pat_dir = re.compile(r"Using log directory: (\S+)")

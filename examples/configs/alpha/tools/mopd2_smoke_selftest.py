@@ -155,7 +155,7 @@ def identity_spec():
 
 def write_identity(d, spec, routing, data_path, config_line=True, extra_lines=(), logdir="same"):
     cache = "/c/mcore_ckpt/model_"
-    # 실제 로그 (mopd1/s3.log:23): "📊 Using log directory: <log_dir>/exp_NNN" — 덤프가 쌓이는 디렉토리다. run_grpo.py 는 Final config 뒤에 찍는다.
+    # 실제 로그 (mopd1/s3.log:23): "📊 Using log directory: <log_dir>/exp_NNN" — 덤프가 쌓이는 디렉토리다. examples/nemo_gym/run_grpo_nemo_gym.py:148 이 찍는다 (실제 로그에서는 Final config 앞 — 판정기는 순서를 보지 않는다).
     #   설정 줄을 뺀 사례에서도 이 줄은 남긴다 (고장 하나만 넣는다)
     logdir_line = [] if logdir is None else [f"📊 Using log directory: {d if logdir == 'same' else logdir}"]
     lines = ["Final config:", f"MasterConfig(policy={{'model_name': '{B.TEACHERS['self']}'}}, data={{'shuffle': True, 'train': [{{'data_path': '{data_path}', "
@@ -384,7 +384,7 @@ def main() -> int:
     case("workplace 도구 응답의 25% 가 감싼 오류 + 8% 가 평문 500 본문 (합 33%)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 24"],
          rows=wpa_rows(24, lambda i: "err_w" if i % 4 == 0 else "plain500" if i % 12 == 1 else "ok_w"))
     # 검토 3 단계 N6: 형식은 정상인데 내용이 실패인 본문 — 환경 상태가 비면 모든 호출이 이렇게 돌아온다. 앞 판은 PASS 였다
-    case("IPI 도구 응답이 전부 값으로 돌려준 실패 (not found — 환경 상태가 비었다)", 1,
+    case("IPI 도구 응답이 전부 값으로 돌려준 실패 (not found — 합성 극단. 실제 빈 environment 는 오류 + 실패 약 57%, GATES 한계 절)", 1,
          [f"도구 agent {IPI}: 도구 응답 {n_ipi} 중 깨진 호출 (오류 0 + 값으로 돌려준 실패 {n_ipi})"], rows=set_bodies(IPI, "soft_i"))
     case("workplace 도구 응답의 61% 가 값으로 돌려준 실패", 1, [f"도구 agent {WPA}: 도구 응답 72 중 깨진 호출 (오류 0 + 값으로 돌려준 실패 44)"],
          rows=wpa_rows(24, lambda i: "soft_w" if i % 5 < 3 else "ok_w"))

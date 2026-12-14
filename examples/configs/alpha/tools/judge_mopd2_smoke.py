@@ -26,7 +26,7 @@ routing 의 경로 집합이 TEACHERS 와 다르면 판정하지 않고 실패�
   --reward-agent               구조화 출력 v4 만 — 그 밖의 agent 에 양수 보상이 찍히면 skip_verification 이 듣지 않은 것이다
   --neg-reward-min             effort shaping (env.nemo_gym.effort_levels) 은 skip 과 무관하게 돈다: 원래 보상 0 · `{reasoning effort: efficient}` 행의 마지막 응답이
                                low_ub 15,000 토큰을 넘으면 보상 = low_penalty 1 × low_weight 0.1 × (1 − 길이/15,000) < 0. 길이는 생성 상한 32,768 이하이므로
-                               하한은 0.1 × (1 − 32,768/15,000) = −0.1185. 그보다 낮은 음수는 FAIL (비교는 반올림 전 값). mopd1/s3 덤프 120 개 전수: 음수 5 행
+                               하한은 0.1 × (1 − 32,768/15,000) = −0.1185. 그보다 낮은 음수는 FAIL (비교는 반올림 전 값). mopd1/s3 덤프 120 개 전수: 음수 5 행 (벌점 전 값으로는 6 행 — 옛 벌점 코드가 step 68 의 한 행을 0 으로 지웠다)
                                (step 34 · 35 · 56 · 73 · 84, 전부 mcqa, 최소 −0.0798) — 값이 위 식과 float32 로 같다
   --neg-reward-agent           음수 보상을 허용하는 agent = 블렌드 (routing 파일의 짝) 에서 마지막 user 턴에 low_string 이 든 행이 있는 agent.
                                rollouts._apply_effort_shaping 과 같은 방식으로 읽는다. mopd2_v1 은 mcqa 135 행뿐 · 스모크 블렌드는 0 행 (→ 스모크에서는 음수가 전부 FAIL)
