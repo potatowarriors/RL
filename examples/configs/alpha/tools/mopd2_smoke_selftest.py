@@ -21,6 +21,7 @@ import yaml
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import analyze_mopd_smoke as A  # noqa: E402
 import build_general_blend as G  # noqa: E402
 import build_mopd2_blend as B  # noqa: E402
 import judge_mopd2_smoke as J  # noqa: E402
@@ -83,22 +84,41 @@ def make_row(rng, agent, kind, gens, bodies=(), n_prompt=40, slm=1.0, reward=0.0
     return {"agent": agent, "ids": ids, "mask": mask, "adv": adv, "prev": prev, "gen": gen, "slm": slm, "reward": reward}
 
 
-def healthy(rng, tok):
-    ok = tok('{"status": "success", "id": "00000042"}', add_special_tokens=False)["input_ids"]
+BODY_TEXT = {  # 실제 롤아웃 (p0_measure/wpa/val_mopd1 · mixed/s1b_1211) 의 도구 응답 본문 형식 그대로
+    "ok_w": '{"output":{"status":"success","id":"00000042"}}',
+    "ok_i": '{"output":"{\\"property_id\\": \\"PROP-101\\", \\"name\\": \\"Maple Street Condo\\"}"}',
+    "ok_n": "29",
+    "err_w": '{"output":"Error executing tool \'company_directory_find_email_address\': \'NoneType\' object is not subscriptable"}',
+    "err_i": '{"output":"Unknown tool: get_praticurse"}',
+    "http": '{"detail":"Session not initialized. Please call seed_session first."}',
+    "raw": "Error executing tool 'company_directory_find_email_address': 'NoneType' object is not subscriptable",
+    "text": "customer list: 3 items found",
+    "stdout": "Total placed: (0, [(6, 7), (0, 5), (2, 7)])",
+}
 
-    def multi(agent, kind, calls, glen=60):
-        return make_row(rng, agent, kind, [glen] * calls, [ok] * (calls - 1))
+
+def bodies(tok):
+    """본문 문자열 → 토큰 목록. 템플릿은 <tool_response> 와 본문 사이에 줄바꿈을 둔다."""
+    return {k: tok("\n" + v + "\n", add_special_tokens=False)["input_ids"] for k, v in BODY_TEXT.items()}
+
+
+def healthy(rng, tok):
+    bd = bodies(tok)
+
+    def multi(agent, kind, calls, glen=60, ok="ok_w", err=None, rate=0.0):
+        # 건강한 런에도 모델의 잘못된 호출로 오류 응답이 섞인다 (학생 실측 workplace 4.8% · IPI 1.9%)
+        return make_row(rng, agent, kind, [glen] * calls, [bd[err] if err and rng.random() < rate else bd[ok] for _ in range(calls - 1)])
 
     steps = []
     for step in range(3):
         rows = [make_row(rng, IF, "general", [150]) for _ in range(14)]
         rows += [make_row(rng, CAL, "real", [120]) for _ in range(6)]
         rows += [make_row(rng, SO4, "real", [80]) for _ in range(6)]
-        rows += [multi(IPI, "real", rng.choice([2, 3, 4])) for _ in range(6)]
-        rows += [multi(WPA, "real", rng.choice([3, 4, 5, 6])) for _ in range(7)] + [make_row(rng, WPA, "real", [80])]  # 8 중 1 은 도구 없이 답함
+        rows += [multi(IPI, "real", rng.choice([2, 3, 4]), ok="ok_i", err="err_i", rate=0.02) for _ in range(6)]
+        rows += [multi(WPA, "real", rng.choice([3, 4, 5, 6]), err="err_w", rate=0.05) for _ in range(7)] + [make_row(rng, WPA, "real", [80])]  # 8 중 1 은 도구 없이 답함
         rows += [make_row(rng, MCQA, "noise", [200]) for _ in range(8)]
         rows += [make_row(rng, CODE, "noise", [400]) for _ in range(6)]
-        rows += [multi(NST, "noise", rng.choice([1, 2, 5]), 80) for _ in range(2)]
+        rows += [multi(NST, "noise", rng.choice([1, 2, 5]), 80, ok="ok_n") for _ in range(2)]
         if step == 0:
             rows += [make_row(rng, SWE, "noise", [450], n_prompt=56800) for _ in range(2)]
         rng.shuffle(rows)
@@ -168,16 +188,39 @@ def main() -> int:
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(B.TEACHERS["self"], trust_remote_code=True)
-    err = tok("Error executing tool 'company_directory_find_email_address': 'NoneType' object is not subscriptable", add_special_tokens=False)["input_ids"]
+    bd = bodies(tok)
     routing = yaml.safe_load(open(a.routing))
     base = healthy(random.Random(20261214), tok)
 
     # (이름, 행 변형, 신원 변형, 인자 변형, 기대 rc, 허용 사유)
     cases = []
 
-    def case(name, rc, allow, rows=None, ident=None, args=None, mode="ms1", run_routing=None, data=None, log_lines=()):
-        """allow[0] = 반드시 나와야 하는 사유, 나머지 = 함께 나와도 되는 사유."""
-        cases.append((name, rc, allow, rows, ident, args, mode, run_routing, data, log_lines))
+    def case(name, rc, allow, rows=None, ident=None, args=None, mode="ms1", run_routing=None, data=None, log_lines=(), split=False, log_only=False):
+        """allow[0] = 반드시 나와야 하는 사유, 나머지 = 함께 나와도 되는 사유. split = step 3 덤프를 둘째 디렉토리에 둔다. log_only = 덤프 없이 로그만."""
+        cases.append((name, rc, allow, rows, ident, args, mode, run_routing, data, log_lines, split, log_only))
+
+    def wpa_rows(n, pattern=lambda i: "ok_w", calls=4, glen=60):
+        """workplace 행을 전부 걷어 내고 n 행을 새로 넣는다. pattern(i) = i 번째 도구 응답의 본문 이름."""
+        def f(steps, rng):
+            k = [0]
+
+            def body():
+                k[0] += 1
+                return bd[pattern(k[0] - 1)]
+            for rows in steps:
+                rows[:] = [r for r in rows if r["agent"] != WPA]
+            for j in range(n):
+                steps[j % len(steps)].append(make_row(rng, WPA, "real", [glen] * calls, [body() for _ in range(calls - 1)]))
+        return f
+
+    def set_bodies(agent, name):
+        def f(steps, rng):
+            for rows in steps:
+                for i, r in enumerate(rows):
+                    if r["agent"] == agent:
+                        calls = max(A.gen_runs(r["mask"]), 2)
+                        rows[i] = make_row(rng, agent, "real" if agent != NST else "noise", [60] * calls, [bd[name]] * (calls - 1))
+        return f
 
     def drop_pair(flag, value=None):
         def f(args):
@@ -246,12 +289,29 @@ def main() -> int:
 
     case("teacher 점수가 짧아 꼬리가 0 (workplace 6 행 · 40 토큰)", 1, ["0 으로 채워진 구간", "0 으로 채워진 토큰"],
          rows=lambda s, rng: [zero_tail(rng, r) for r in rows_of(s, WPA)[:6]])
+    def zero_mid(rng, r, k=3, at=40):  # 행 중간의 teacher 0 · 학생 불확실 연속 — 채움이 아니다 (teacher 가 결정적인 구간)
+        for i in [i for i, m in enumerate(r["mask"]) if m][at:at + k]:
+            r["prev"][i] = -rng.uniform(0.5, 3.0)
+            r["gen"][i] = r["prev"][i] + rng.gauss(0.0, 0.02)
+            r["adv"][i] = -r["prev"][i]
+
     case("teacher 점수 꼬리 0 — 한 행 · 학생 불확실 3 토큰", 1, ["0 으로 채워진 구간"], rows=lambda s, rng: zero_tail(rng, rows_of(s, CAL)[0], 3, unsure=True))
-    case("teacher 점수 꼬리 0 — 한 행 · 학생 불확실 2 토큰 (검출 한계 아래, 문서화된 한계)", 0, [],
-         rows=lambda s, rng: zero_tail(rng, rows_of(s, CAL)[0], 2, unsure=True))
+    case("teacher 점수 꼬리 0 — 한 행 · 학생 불확실 2 토큰", 1, ["0 으로 채워진 구간"], rows=lambda s, rng: zero_tail(rng, rows_of(s, CAL)[0], 2, unsure=True))
+    case("teacher 점수 꼬리 0 — 한 행 · 학생 불확실 1 토큰 (검출 한계 아래, 문서화된 한계)", 0, [],
+         rows=lambda s, rng: zero_tail(rng, rows_of(s, CAL)[0], 1, unsure=True))
+    case("다중 턴 행의 꼬리 0 — 마지막 턴 전체와 그 앞 턴의 끝 (도구 응답을 넘어 이어진다)", 1, ["0 으로 채워진 구간", "0 으로 채워진 토큰"],
+         rows=lambda s, rng: zero_tail(rng, next(r for r in rows_of(s, WPA) if A.gen_runs(r["mask"]) >= 3), 70))
+    case("행 중간의 teacher 0 · 학생 불확실 3 토큰 연속 (꼬리가 아니다 — teacher 가 결정적인 구간)", 0, [], rows=lambda s, rng: zero_mid(rng, rows_of(s, CAL)[0]))
     case("teacher logprob 양수 (정렬 어긋남)", 1, ["양수인 토큰", "참조 띠"], rows=lambda s, rng: [shift_pos(rng, r) for r in rows_of(s, IF)[:3]])
     case("생성 토큰 밖에 차이가 실림", 1, ["생성 토큰이 아닌 자리"], rows=lambda s, rng: [off_mask(rng, r) for r in rows_of(s, SO4)[:3]])
-    case("calendar 행에 보상 (skip_verification 이 안 들음)", 1, ["보상이 0 이 아닌 행"], rows=lambda s, rng: [r.update(reward=1.0) for r in rows_of(s, CAL)[:5]])
+    case("calendar 행에 보상 (skip_verification 이 안 들음)", 1, ["보상이 양수인 행"], rows=lambda s, rng: [r.update(reward=1.0) for r in rows_of(s, CAL)[:5]])
+    case("calendar 한 행에 NaN 보상", 1, ["보상이 양수인 행"], rows=lambda s, rng: rows_of(s, CAL)[0].update(reward=float("nan")))
+    case("mcqa 한 행에 effort shaping 의 음수 보상 −0.0559 (mopd1/s3 step 73 실제 값 — 정상)", 0, [], rows=lambda s, rng: rows_of(s, MCQA)[0].update(reward=-0.0559))
+    case("mcqa 한 행에 effort shaping 의 음수 보상 (ms2 방식)", 0, [],
+         rows=lambda s, rng: ([rows.__setitem__(slice(None), [r for r in rows if r["agent"] != SWE]) for rows in s], rows_of(s, MCQA)[0].update(reward=-0.0559)), mode="ms2")
+    case("mcqa 한 행에 길이 감점 하한 (−0.1185) 보다 낮은 음수 보상 −0.5", 1, ["하한"], rows=lambda s, rng: rows_of(s, MCQA)[0].update(reward=-0.5))
+    case("음수 보상인데 --neg-reward-min 없음 (판정기 기본은 음수도 FAIL)", 1, ["보상이 음수인 행"], rows=lambda s, rng: rows_of(s, MCQA)[0].update(reward=-0.0559),
+         args=drop_pair("--neg-reward-min"))
     case("구조화 출력 v4 보상은 허용", 0, [], rows=lambda s, rng: [r.update(reward=1.0) for r in rows_of(s, SO4)[:5]])
     case("IPI 행만 마스킹 (전체 상한 아래)", 1, ["그 환경의 행이 학습에서 빠진다"], rows=lambda s, rng: [r.update(slm=0.0) for r in rows_of(s, IPI)[:2]],
          args=lambda x: x + ["--masked-max", "0.05"])
@@ -260,6 +320,11 @@ def main() -> int:
     case("혼합 슬롯의 IPI 만 학생 수준 (슬롯 평균에 묻힘)", 2, ["실제 슬롯의 agent"], rows=lambda s, rng: [regap(rng, r, "student") for r in rows_of(s, IPI)])
     case("런이 다른 블렌드를 읽음 (launch.sh 에 DATA 누락)", 1, ["런이 읽은 학습 데이터"], data="/d/alpha_blends/rlvr1_alpha_judgefree.jsonl")
     case("배치 재시도 줄", 1, ["배치 재시도 줄"], log_lines=["❌ NeMo-Gym batch did not complete prompt groups [17]; retrying (attempt 1/3)"])
+    case("덤프가 두 디렉토리에서 옴 (같은 tag 재기동 뒤 exp_* 가 두 시도를 섞음)", 1, ["덤프가 디렉토리 2 곳"], split=True)
+    case("기동 직후 확인 (--log-only) — 건강", 0, [], log_only=True)
+    case("기동 직후 확인 (--log-only) — 런이 다른 블렌드를 읽음", 1, ["런이 읽은 학습 데이터"], data="/d/alpha_blends/rlvr1_alpha_judgefree.jsonl", log_only=True)
+    case("기동 직후 확인 (--log-only) — 레시피가 calendar 를 학생 자신에게 보냄", 1, ["런이 쓴 라우팅이"], run_routing=lambda r: dict(r, **{CAL: B.TEACHERS["self"]}), log_only=True)
+    case("기동 직후 확인 (--log-only) — 설정 줄이 아직 없음 (증거 부족)", 2, ["Final config 줄이 아직 없다"], run_routing=lambda r: None, log_only=True)
     case("학생 · General teacher 가중치가 참조와 다름 (IF 차이 0.28)", 2, ["참조 띠"], rows=lambda s, rng: [regap(rng, r, "real") for r in rows_of(s, IF)])
     case("신원 인자 없음 (잡음 슬롯이 있어도 필수)", 1, ["신원 검사에는", "--expect-data 는 --driver-log"],
          args=lambda x: drop_pair("--teacher-actors")(drop_pair("--driver-log")(x)))
@@ -271,12 +336,27 @@ def main() -> int:
          rows=lambda s, rng: s[1].append(make_row(rng, CODE, "noise", [300, 200], [[700, 701]])))
     case("마스킹된 행의 가드 실패도 센다", 1, ["생성 구간이 상한"],
          rows=lambda s, rng: s[1].append(make_row(rng, MCQA, "noise", [100, 100], [[700, 701]], slm=0.0)))
-    case("workplace 7 스텝 (상한 6)", 1, ["생성 구간이 상한"], rows=lambda s, rng: s[2].append(make_row(rng, WPA, "real", [50] * 7, [[700, 701]] * 6)))
+    case("workplace 7 스텝 (상한 6)", 1, ["생성 구간이 상한"], rows=lambda s, rng: s[2].append(make_row(rng, WPA, "real", [50] * 7, [bd["ok_w"]] * 6)))
     case("workplace 도구 미실행", 1, ["도구가 실행되지 않는다"], rows=replace_rows(WPA, lambda rng: make_row(rng, WPA, "real", [200])))
     case("IPI 도구 미실행", 1, ["도구가 실행되지 않는다"], rows=replace_rows(IPI, lambda rng: make_row(rng, IPI, "real", [200])))
-    case("workplace 도구 응답이 전부 오류", 1, ["오류만 돌려준다"], rows=replace_rows(WPA, lambda rng: make_row(rng, WPA, "real", [60] * 4, [err] * 3)))
-    case("workplace 행 부족", 1, ["판정 불가"], rows=lambda s, rng: [rows.__setitem__(slice(None), [r for j, r in enumerate(rows) if r["agent"] != WPA or j % 9 == 0]) for rows in s])
-    case("workplace 생성 토큰 부족", 1, ["생성 토큰"], rows=replace_rows(WPA, lambda rng: make_row(rng, WPA, "real", [8, 8], [[700, 701]])))
+    # 도구 오류 — 본문은 실제 형식 (서버가 JSON 으로 감싼 것). 검토 2 단계 H1: 앞 판은 감싸지 않은 문구만 봐서 아래 넷이 전부 PASS 였다
+    case("workplace 도구 응답이 전부 감싼 오류 (실제 형식)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 72"], rows=wpa_rows(24, lambda i: "err_w"))
+    case("workplace 도구 응답이 전부 HTTP 오류 본문 (세션 없음)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 HTTP 오류 본문 72", f"도구 agent {WPA}: 도구 응답 72 중 오류 72"],
+         rows=wpa_rows(24, lambda i: "http"))
+    case("IPI 도구 응답이 전부 Unknown tool (실제 형식)", 1, [f"도구 agent {IPI}: 도구 응답"], rows=set_bodies(IPI, "err_i"))
+    case("workplace 도구 응답이 전부 오류 (감싸지 않은 문구)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 72"], rows=wpa_rows(24, lambda i: "raw"))
+    case("workplace 도구 응답의 40% 가 감싼 오류", 1, [f"도구 agent {WPA}: 도구 응답 72 중 오류 30"], rows=wpa_rows(24, lambda i: "err_w" if i % 5 < 2 else "ok_w"))
+    case("workplace 도구 응답의 25% 가 감싼 오류 (상한 30% 아래 — 문서화된 한계)", 0, [], rows=wpa_rows(24, lambda i: "err_w" if i % 4 == 0 else "ok_w"))
+    case("workplace 도구 응답의 1/6 이 HTTP 오류 본문 (전체 상한 아래, 종류 상한 10% 위)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 HTTP 오류 본문 12"],
+         rows=wpa_rows(24, lambda i: "http" if i % 6 == 0 else "ok_w"))
+    case("workplace 도구 응답 본문이 JSON 이 아님 (판별이 형식을 못 읽음)", 1, [f"도구 agent {WPA}: 도구 응답 72 중 JSON 이 아닌 본문 72"], rows=wpa_rows(24, lambda i: "text"))
+    case("ns_tools 도구 응답이 표준 출력 원문 (JSON 아님 — 세기만 한다)", 0, [], rows=set_bodies(NST, "stdout"))
+    # 행 수 경계 (--tool-min-rows 8) — 행마다 생성 토큰 600 이라 슬롯의 토큰 기준 (2,000) 은 걸리지 않는다
+    case("workplace 5 행", 1, [f"도구 agent {WPA}: 행 5 < 8"], rows=wpa_rows(5, calls=5, glen=120))
+    case("workplace 7 행 (기준 8 바로 아래)", 1, [f"도구 agent {WPA}: 행 7 < 8"], rows=wpa_rows(7, calls=5, glen=120))
+    case("workplace 8 행 (기준)", 0, [], rows=wpa_rows(8, calls=5, glen=120))
+    case("workplace 행 없음", 1, [f"도구 agent {WPA}: 행 0 < 8", f"실제 슬롯 {B.TEACHERS['workplace']}: 생성 토큰"], rows=wpa_rows(0))
+    case("workplace 생성 토큰 부족", 1, [f"실제 슬롯 {B.TEACHERS['workplace']}: 생성 토큰 384 < 2000"], rows=wpa_rows(24, calls=2, glen=8))
     case("--tool-agent 인데 토크나이저 없음", 1, ["--tokenizer 가 필요"], args=drop_pair("--tokenizer"))
     case("실제 슬롯 하나를 인자에서 뺌", 1, ["어디에도 없다"], args=drop_pair("--real-slot", B.TEACHERS["workplace"]))
     case("모르는 agent 의 턴 상한", 1, ["routing 에 없다"], args=lambda x: x + ["--turn-cap", "no_such_agent=3"])
@@ -287,7 +367,7 @@ def main() -> int:
     bad = 0
     expect_data = a.routing[:-len(".routing.yaml")] + ".jsonl"
     ran = 0
-    for n, (name, want, allow, rows_fn, ident_fn, args_fn, mode, rr_fn, data, log_lines) in enumerate(cases):
+    for n, (name, want, allow, rows_fn, ident_fn, args_fn, mode, rr_fn, data, log_lines, split, log_only) in enumerate(cases):
         if a.only and a.only not in name:
             continue
         ran += 1
@@ -297,10 +377,19 @@ def main() -> int:
             rows_fn(steps, rng)
         if ident_fn:
             ident_fn(spec)
-        write_dumps(d, steps)
+        dumps = []
+        if not log_only:
+            write_dumps(d, steps)
+            dumps = [os.path.join(d, "train_data_step[1-3].jsonl")]
+        else:
+            os.makedirs(d, exist_ok=True)
+        if split:  # 같은 tag 로 다시 띄운 뒤의 모습 — 둘째 시도의 디렉토리가 하나 더 있고 `exp_*` 가 둘을 함께 집는다
+            os.makedirs(os.path.join(d, "exp_002"))
+            os.rename(os.path.join(d, "train_data_step3.jsonl"), os.path.join(d, "exp_002", "train_data_step3.jsonl"))
+            dumps.append(os.path.join(d, "exp_002", "train_data_step[1-3].jsonl"))
         used = rr_fn(dict(routing)) if rr_fn else dict(routing)
         log, act = write_identity(d, spec, used, data or expect_data, config_line=used is not None, extra_lines=log_lines)
-        args = J.build_args(mode, a.routing, log, act, DRIVER_IP, [os.path.join(d, "train_data_step[1-3].jsonl")])
+        args = J.build_args(mode, a.routing, log, None if log_only else act, DRIVER_IP, dumps, log_only=log_only)
         if args_fn:
             args = args_fn(args)
         p = subprocess.run([sys.executable, "-I", os.path.join(HERE, "analyze_mopd_smoke.py")] + args, capture_output=True, text=True)
@@ -312,9 +401,10 @@ def main() -> int:
         bad += not ok
         print(f"[{'OK' if ok else 'BAD'}] {name}: rc {p.returncode} (기대 {want}) · 줄 {len(flagged)}" + ("" if ok else f" · 벗어난 줄 {stray[:3]} · stderr {p.stderr[-300:]!r}"))
         if ok and not a.keep:
-            for fn in os.listdir(d):
-                if fn.startswith("train_data_step"):
-                    os.remove(os.path.join(d, fn))
+            for sub in (d, os.path.join(d, "exp_002")):
+                for fn in os.listdir(sub) if os.path.isdir(sub) else []:
+                    if fn.startswith("train_data_step"):
+                        os.remove(os.path.join(sub, fn))
     print(f"selftest: {ran - bad}/{ran} 기대대로 (routing {a.routing}, agent {len(routing)})")
     return 1 if bad else 0
 
