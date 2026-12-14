@@ -24,6 +24,11 @@ prev_logprobs 는 학습 엔진의 학생 logprob, generation_logprobs 는 vLLM 
     FAIL. 줄이나 액터를 못 맞춰도 FAIL — 신원 증거 부족은 멈출 사유다 (검토 3차). 액터는 routing 의 서로 다른 경로를 빠짐·중복 없이 덮어야 한다 (검토 4차 L2).
     MS2 방식 (--noise-slot 없음) 은 두 인자가 필수이고 --no-identity 로만 끈다 (검토 4차 L1). 드라이버 로그는 Ray 줄 중복 제거가 적재 줄을 지우지 않게
     `RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.loaded.checkpoint` 로 기동한 런이어야 한다 — 경로에 숫자가 있으면 적재 줄끼리 같은 줄로 묶인다 (검토 4차 M1). 로그 접두 pid 와 상태 API pid 는 같은 값이다 (두 노드 실측 2026-11-09).
+    --fresh-slot 경로 (MOPD2 teacher 다섯 변형의 SWE 슬롯, 2026-12-15 검토 M1): 이 런에 처음 들어온 teacher 슬롯. 그 teacher 액터의 같은 (노드, pid) 에
+    `successfully saved checkpoint from iteration 0 to …mcore_ckpt/model_<경로>` 줄 (이 런이 HF 에서 변환해 캐시를 쓴 줄) 이 있어야 하고 — 없으면 런 전에 있던
+    캐시를 읽은 것이라 FAIL (신원 증거 부족) — 드라이버 로그의 `[teacher_logprob] group=<그 teacher 의 alias> samples=N` 합이 덤프의 그 슬롯 행 수 이상이어야
+    한다 (모자라면 그 행을 다른 teacher 그룹이 채점한 것이다 — FAIL). 적재 줄 검사에 더하는 것이고 대신하지 않는다. 채점 줄은 수집기 한 프로세스가 찍어
+    Ray 줄 중복 제거에 걸리지 않는다 (같은 출처의 줄은 묶지 않는다, mopd2/s1 실측 5,119 줄).
   종료 코드 2 (증거 부족) 는 실제 슬롯의 잡음 바닥 판정에만 쓴다 — 멈추지 않고 보고한다.
 
 MOPD2 (RL_PLAN.md 결정 115, GATES.md "MS1 · MS2 의 MOPD2 적용") 에서 더한 것:
@@ -195,15 +200,31 @@ def tool_soft_failure(body):
     return False
 
 
-def teacher_identity(log_path, routing, actors_path, driver_ip):
-    """teacher 액터 (노드, pid) ↔ 드라이버 로그의 실제 적재 경로. (판정, 상세) — 판정 None = 증거 부족."""
+def teacher_identity(log_path, routing, actors_path, driver_ip, fresh=()):
+    """teacher 액터 (노드, pid) ↔ 드라이버 로그의 실제 적재 경로. (판정, 상세) — 판정 None = 증거 부족.
+
+    fresh = 이 런에 처음 들어온 teacher 슬롯의 경로들 (--fresh-slot): 그 액터의 (노드, pid) 에 이 런의 변환 저장 줄이 있어야 한다 (없으면 증거 부족).
+    상세에 그 teacher 그룹이 채점한 샘플 수 (`[teacher_logprob] group=<alias> samples=N` 의 합) 를 남긴다 — 덤프 행 수와의 대조는 부른 쪽이 한다.
+    """
     ansi = re.compile(r"\x1b\[[0-9;]*m")
     loaded = collections.defaultdict(set)  # (node_ip, pid) -> {model_<경로>}
+    saved = collections.defaultdict(set)  # (node_ip, pid) -> {이 런이 변환해 쓴 model_<경로>} — fresh 가 있을 때만 읽는다
+    scored = collections.Counter()  # teacher 그룹 alias -> 채점한 샘플 수 — fresh 가 있을 때만 읽는다
     pat = re.compile(r"\(MegatronPolicyWorker(?:\[rank=\d+\])? pid=(\d+)(?:, ip=([0-9.]+))?\)\s+successfully loaded checkpoint from \S*?mcore_ckpt/(model_[^\s\[/]+)")
+    pat_save = re.compile(r"\(MegatronPolicyWorker(?:\[rank=\d+\])? pid=(\d+)(?:, ip=([0-9.]+))?\)\s+successfully saved checkpoint from iteration\s+0 to \S*?mcore_ckpt/(model_[^\s\[/]+)")
+    pat_score = re.compile(r"\[teacher_logprob\] group=(\S+) samples=(\d+)")
     for line in open(log_path, errors="replace"):
-        m = pat.search(ansi.sub("", line))
+        line = ansi.sub("", line)
+        m = pat.search(line)
         if m:
             loaded[(m.group(2) or driver_ip, int(m.group(1)))].add(re.sub(r"__hfovr_\w+$", "", m.group(3)))  # setup.py hf_config_overrides 접미사
+        if fresh:
+            m = pat_save.search(line)
+            if m:
+                saved[(m.group(2) or driver_ip, int(m.group(1)))].add(re.sub(r"__hfovr_\w+$", "", m.group(3)))
+            m = pat_score.search(line)
+            if m:
+                scored[m.group(1)] += int(m.group(2))
     actors = json.load(open(actors_path))
     detail, missing, mism = {"teachers": {}}, [], []
     # 덮음 (검토 4차 L2): 액터 이름·(노드, pid) 가 겹치지 않고, 액터 수 = routing 의 서로 다른 경로 수, 액터 alias 의 경로 집합 = routing 경로 전부.
@@ -222,6 +243,11 @@ def teacher_identity(log_path, routing, actors_path, driver_ip):
             missing.append(act.get("name"))
         elif got != {"model_" + want.replace("/", "_")}:
             mism.append((alias, want, sorted(got)))
+        if want is not None and want in fresh:
+            conv = "model_" + want.replace("/", "_") in saved.get((act["node_ip"], int(act["pid"])), ())
+            detail["teachers"][act.get("name")].update(converted_in_run=conv, scored_samples=scored.get(alias, 0))
+            if not conv:
+                missing.append(f"{act.get('name')}: 이 런의 변환 저장 줄 (successfully saved checkpoint from iteration 0 to …) 이 없다 — 런 전에 있던 변환 캐시를 읽었다 (낡은 캐시일 수 있다)")
     want_paths = set(routing.values())
     if len(set(names)) != len(names) or len(set(keys)) != len(keys):
         missing.append(f"액터 이름·(노드, pid) 중복: {names}")
@@ -229,6 +255,8 @@ def teacher_identity(log_path, routing, actors_path, driver_ip):
         missing.append(f"액터 {len(actors)} 개 ≠ routing 의 서로 다른 경로 {len(want_paths)} 개")
     if covered != want_paths:
         missing.append(f"액터가 덮지 않는 routing 경로: {sorted(want_paths - covered)}")
+    for path in sorted(set(fresh) - want_paths):
+        missing.append(f"--fresh-slot {path} 가 routing 에 없다")
     detail["missing"], detail["mismatch"] = missing, mism
     if mism:
         return False, detail
@@ -321,6 +349,8 @@ def main() -> int:
     ap.add_argument("--teacher-actors", help="check_placement.py --actors-out 가 남긴 JSON")
     ap.add_argument("--driver-ip", default="10.0.37.4", help="로그에서 ip= 가 없는 줄의 노드 (드라이버 노드)")
     ap.add_argument("--no-identity", action="store_true", help="신원 검사를 끄는 유일한 방법 (검토 4차 L1 · MOPD2 부터 방식과 무관하게 필수)")
+    ap.add_argument("--fresh-slot", action="append", default=[],
+                    help="이 런에 처음 들어온 teacher 슬롯의 경로 — 그 액터에 이 런의 변환 저장 줄이 있어야 하고, 채점 줄의 샘플 수가 덤프의 그 슬롯 행 수 이상이어야 한다")
     ap.add_argument("--default-turn-cap", type=int, default=None, help="--turn-cap 에 없는 agent 의 생성 구간 상한 (없으면 그 agent 는 검사하지 않는다)")
     ap.add_argument("--turn-cap", action="append", default=[], help="agent=N — 행마다 생성 구간 수 상한")
     ap.add_argument("--tool-agent", action="append", default=[], help="agent=비율 — 도구 응답이 있는 행의 최소 비율")
@@ -721,16 +751,23 @@ def main() -> int:
         check_data(data_path)
     elif a.expect_data:
         fail("--expect-data 는 --driver-log 가 필요하다")
+    if a.fresh_slot and set(a.fresh_slot) - set(a.real_slot):
+        fail(f"--fresh-slot {sorted(set(a.fresh_slot) - set(a.real_slot))} 는 --real-slot 이어야 한다")
     have_id = bool(a.driver_log and a.teacher_actors)
     if not have_id and (not a.no_identity or a.driver_log or a.teacher_actors):
         fail("teacher 신원 검사에는 --driver-log 와 --teacher-actors 가 둘 다 필요하다 — 끄려면 둘 다 빼고 --no-identity")
     elif have_id:
-        ok_id, detail = teacher_identity(a.driver_log, routing, a.teacher_actors, a.driver_ip)
+        ok_id, detail = teacher_identity(a.driver_log, routing, a.teacher_actors, a.driver_ip, fresh=a.fresh_slot)
         print("teacher identity:", json.dumps(detail, ensure_ascii=False))
         if ok_id is None:
             fail(f"teacher 신원 증거 부족 (멈춘다) — 적재 줄이나 액터를 맞추지 못했다: {detail.get('missing')}")
         elif not ok_id:
             fail(f"teacher 가 routing 과 다른 경로를 로드했다: {detail['mismatch']}")
+        for path in a.fresh_slot:  # 새 teacher 슬롯의 행을 그 teacher 그룹이 채점했는가 — 채점 줄은 뒤 step 의 수집분도 세므로 덤프 행 수가 하한이다
+            rows = (res.get(path) or {}).get("rows", 0)
+            got = sum(t.get("scored_samples", 0) for t in detail["teachers"].values() if t.get("routing") == path)
+            if got < rows:
+                fail(f"새 teacher 슬롯 {path}: 드라이버 로그의 채점 줄 (teacher_logprob group=…) 샘플 {got} < 덤프의 그 슬롯 행 {rows} — 그 행을 다른 teacher 그룹이 채점했다")
         check_run_routing(run_routing(a.driver_log))
     verdict = "FAIL" if fails else "INSUFFICIENT" if insufficient else "PASS"
     print("dump verdict:", verdict)

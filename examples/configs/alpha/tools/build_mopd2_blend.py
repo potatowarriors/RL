@@ -65,6 +65,26 @@ SHARES = {
 }
 VAL_FILES = B1.VAL_FILES + [MIXED_VAL, WORKPLACE_VAL]
 
+# SWE teacher 변형 (사용자 2026-12-14 "swe teacher를 포함시켜", --swe-rows): 다섯째 teacher = SWE E2E teacher `teacher_swe_e2e` s8 step 52.
+# Ultra 공개 MOPD 처럼 SWE 피벗 단일 스텝 행을 SWE teacher 에게 보낸다 (mopd.yaml:816). 도구 몫 (fill) 에서 swe_pivot agent 를 떼어 따로 센다 —
+# 다른 몫의 행 수는 v1 과 같고, 도구 몫 + SWE 몫의 합이 v1 의 도구 몫과 같다.
+SWE_AGENT = "swe_pivot_single_step_tool_use_with_argument_comparison_agent"
+TOOL_REST = {"single_step_tool_use_with_argument_comparison_agent", "toolcall_schema_single_step_tool_use_with_argument_comparison_agent"}
+TEACHERS_SWE = dict(TEACHERS, swe=f"{NRL_RESULTS}/teacher_swe_e2e/hf_s8/hf_step_00052")
+SWE_ALL = -1  # --swe-rows -1 = MOPD1 이 쓰지 않은 swe_pivot 행 전부 (검증 몫과 여유 2 행을 뺀 수)
+
+
+def shares_swe(n_swe):
+    """SHARES 에서 도구 몫을 둘로 나눈 표 — "swe" 를 "tool" 바로 앞에 둬 그 앞 몫들의 추출 (rng 순서) 이 v1 과 같게 한다."""
+    out = {}
+    for name, spec in SHARES.items():
+        if name == "tool":
+            out["swe"] = ("swe", spec[1], {SWE_AGENT}, n_swe, True, None)
+            out["tool"] = ("self", spec[1], TOOL_REST, "fill", True, None)
+        else:
+            out[name] = spec
+    return out
+
 
 def keys_of(files):
     out = set()
@@ -104,7 +124,9 @@ def main() -> int:
     ap.add_argument("--prompt-cap", type=int, default=32768)
     ap.add_argument("--tokenizer", default=G.SFT_HF)
     ap.add_argument("--procs", type=int, default=32)
+    ap.add_argument("--swe-rows", type=int, default=0, help="0 = v1 (teacher 넷). N > 0 = swe_pivot N 행을 SWE teacher 에게 (teacher 다섯). -1 = 남는 swe_pivot 행 전부")
     a = ap.parse_args()
+    SHARES, TEACHERS = (shares_swe(a.swe_rows), TEACHERS_SWE) if a.swe_rows else (globals()["SHARES"], globals()["TEACHERS"])  # noqa: N806
     rng = random.Random(a.seed)
     st = collections.defaultdict(collections.Counter)
 
@@ -171,6 +193,8 @@ def main() -> int:
         st[share]["pool_after_filters"] = avail
         if n is ALL:
             counts[share] = avail
+        elif n == SWE_ALL:  # 같은 풀에서 검증 행도 뽑는다 — 검증 몫 (비례) 과 여유 2 행을 남긴다
+            counts[share] = avail - int(a.n_val * avail / a.n_train) - 2
         elif n != "fill":
             counts[share] = n
     fill = [s for s, v in SHARES.items() if v[3] == "fill"]

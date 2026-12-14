@@ -1,0 +1,101 @@
+# MOPD2 + SWE teacher — teacher 다섯 (RL_PLAN.md 결정 117, 사용자 2026-12-14 "swe teacher를 포함시켜")
+#
+# 부모 mopd2_alpha.yaml (teacher 넷, 결정 115) 과 다른 것은 넷뿐이다:
+#   ① 다섯째 teacher  swe = teacher_swe_e2e/hf_s8/hf_step_00052 (SWE E2E teacher, 시작 hf_s6/hf_step_00035 — MOPD1 학생 계열).
+#      swe_pivot 단일 스텝 행을 이 teacher 가 맡는다 — Ultra 공개 MOPD 의 배정 (nemotron-3-ultra/mopd.yaml:816). 부모에서는 학생 자신이 맡았다.
+#      이 teacher 는 학습 밖 과제 · SWE-V 에서 검증되지 않았다 (docs/RL_DATA.md §9.2).
+#   ② 블렌드  mopd_blends/mopd2_swe_v1.jsonl (tools/build_mopd2_blend.py --swe-rows -1): 도구 몫 8% 안에서 swe_pivot 행을 2,211 (3.6%) 로 늘리고
+#      나머지 도구 행을 그만큼 줄였다. 다른 몫은 mopd2_v1 과 같다.
+#   ③ GPU 배치  학습 8 (한 노드) · 생성 3 · teacher 5 × 1 장 (다른 노드). cluster.num_nodes = 물리 2 + teacher 5 = 7 (grpo.py:869-876).
+#      부모는 생성 4 · teacher 4 — 생성이 한 장 준다. 이 배치는 MOPD1 · 부모가 쓴 적이 없다 → 첫 step 에 check_placement.py --gen-gpus 3 --teachers 5.
+#   ④ 저장 · 로그 디렉토리 이름
+#
+# 실행 (DATA · VAL 을 반드시 준다 — 부모 머리말과 같은 이유):
+#   RECIPE=examples/configs/alpha/mopd2_swe_alpha.yaml DATA=<mopd_blends>/mopd2_swe_v1.jsonl VAL=<mopd_blends>/mopd2_swe_v1_val.jsonl \
+#   CKPT=<repo>/results/alpha/mopd2/ckpt_<tag> EXTRA_ENV="RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.loaded.checkpoint" \
+#   examples/configs/alpha/runs/launch.sh mopd2 <tag> env.should_log_nemo_gym_responses=false \
+#     ++logger.wandb.id=mopd2_<tag> ++logger.wandb.resume=allow ++logger.wandb.step_offset=120   # 새 id — mopd2_s1 의 id 를 복사하면 그 런에 섞인다
+# EXTRA_ENV="RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.(loaded|saved).checkpoint" — 판정기가 SWE teacher 의 변환 저장 줄 · 적재 줄을 읽는다.
+# 기동 전: 변환 캐시 $NRL_ROOT/mcore_ckpt/model_<swe 경로> 가 없어야 한다. 판정은 --mode ms2 만 (docs/GATES.md "MS2 의 teacher 다섯 변형").
+defaults: mopd2_alpha.yaml
+
+cluster:
+  num_nodes: 7                          # 물리 2 + teacher 5 (teacher 1개 = 노드 1개로 센다). 학습 노드 = 7 − 5 − 생성 1 = 1
+
+checkpointing:
+  checkpoint_dir: "results/alpha_mopd2_swe"
+
+policy:
+  generation:
+    colocated:
+      resources:
+        gpus_per_node: 3                # 생성 vLLM 3장 (같은 노드의 나머지 5장 = teacher)
+
+data:
+  train:
+    data_path: /home/work/Datasets/LL_datasets/posttraining/RL/alpha_blends/mopd_blends/mopd2_swe_v1.jsonl
+  validation:
+    data_path: /home/work/Datasets/LL_datasets/posttraining/RL/alpha_blends/mopd_blends/mopd2_swe_v1_val.jsonl
+
+_teachers:
+  _override_: true
+  general: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/teacher_general/hf/hf_step_00640
+  mixed: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/teacher_mixed/hf_s2/hf_step_00090
+  workplace: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/teacher_workplace/hf/hf_step_00114
+  self: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/mopd1/hf/hf_step_00120
+  swe: /home/work/vidsearch/repos/project_s/NeMo-RL/results/alpha/teacher_swe_e2e/hf_s8/hf_step_00052   # SWE E2E teacher s8 step 52 (결정 117)
+
+on_policy_distillation:
+  _override_: true                      # 부모의 배정 표와 섞이지 않게 통째로 바꾼다
+  enabled: true
+  strict_agent_name_match: true         # 매핑 없는 agent 가 조용히 기본 teacher 로 가지 않게 (opd.py:154-184)
+  deduplicate_shared_teacher_checkpoints: true
+  teacher_model_by_agent_name:          # build_mopd2_blend.py 의 mopd2_swe_v1.routing.yaml (--swe-rows) 과 같아야 한다 (검사기 확인)
+    # General 640
+    instruction_following_simple_agent: ${_teachers.general}
+    structured_outputs_simple_agent: ${_teachers.general}
+    structured_outputs_v3_simple_agent: ${_teachers.general}
+    citation_format_simple_agent: ${_teachers.general}
+    freeform_formatting_simple_agent: ${_teachers.general}
+    genrm_simple_agent: ${_teachers.general}
+    genrm_simple_agent_reasoning_off: ${_teachers.general}
+    multichallenge_simple_agent: ${_teachers.general}
+    inverse_if_simple_agent: ${_teachers.general}
+    abstention_simple_agent: ${_teachers.general}
+    jailbreak_detection_simple_agent: ${_teachers.general}
+    jailbreak_refusal_with_explanation: ${_teachers.general}
+    jailbreak_hard_refusal_with_helplines: ${_teachers.general}
+    jailbreak_engagement_with_disclaimer: ${_teachers.general}
+    jailbreak_hard_refusal_no_redirection: ${_teachers.general}
+    over_refusal_detection_simple_agent: ${_teachers.general}
+    # 혼합 블렌드 teacher (s2 step 90)
+    calendar_simple_agent: ${_teachers.mixed}
+    structured_outputs_v4_simple_agent: ${_teachers.mixed}
+    indirect_prompt_injection_simple_agent: ${_teachers.mixed}
+    # 실행형 도구 teacher
+    workplace_assistant_simple_agent: ${_teachers.workplace}
+    # 학생 자신 (시작점) — STEM · 코드 · 수학 · 도구 단일 스텝
+    mcqa_simple_agent: ${_teachers.self}
+    equivalence_llm_judge_simple_agent: ${_teachers.self}
+    reasoning_gym_simple_agent: ${_teachers.self}
+    ns_tools_simple_agent: ${_teachers.self}
+    rdkit_chemistry_agent: ${_teachers.self}
+    code_gen_simple_agent: ${_teachers.self}
+    math_with_judge_simple_agent: ${_teachers.self}
+    single_step_tool_use_with_argument_comparison_agent: ${_teachers.self}
+    swe_pivot_single_step_tool_use_with_argument_comparison_agent: ${_teachers.swe}
+    toolcall_schema_single_step_tool_use_with_argument_comparison_agent: ${_teachers.self}
+  non_colocated_teachers:
+    enabled: true
+    default_teacher_cfg:                # teacher 1개 = GPU 1장 (TP1 — GDN, EP1, CP1). 부모와 같다
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 1
+      num_nodes: 1
+      gpus_per_node: 1
+      precision: bf16
+      micro_batch_size: 1
+
+logger:
+  log_dir: "logs/alpha_mopd2_swe"

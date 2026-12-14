@@ -1402,6 +1402,55 @@ $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alph
   - 정정 뒤: 판정기 · 판정 명령은 AST 가 정정 전과 같다 (주석 · docstring 만). 음성 대조는 사례 이름 하나만 바뀌었고 최종 파일로 다시 돌려 86/86.
   - 검증자가 확인하지 못한 것: workplace 학습 행과 측정 과제의 분포 차이 (범주 층화로 대신) · 학습 경로의 IPI 세션 시딩 (런 없이는 확인 불가).
 
+#### MS2 의 teacher 다섯 변형 — SWE teacher (2026-12-14 정의, `RL_PLAN.md` 결정 117, 사용자 "swe teacher를 포함시켜")
+
+**무엇을 지키나.** 레시피 `mopd2_swe_alpha.yaml` 이 teacher 다섯 (위 넷 + SWE E2E teacher `teacher_swe_e2e/hf_s8/hf_step_00052`) 을 올리고, swe_pivot 단일 스텝 행을 SWE teacher 가 채점한다는 것. 나머지는 위 정의 그대로다. teacher 의 품질 (SWE-V 를 올리는가) 은 이 게이트가 보지 않는다.
+
+| 항목 | teacher 넷 (위 정의) | teacher 다섯 |
+|---|---|---|
+| 판정 방식 | `--mode ms1` · `ms2` | **`ms2` 만.** `ms1` 은 사용법 오류 (rc 1, 판정 줄 없음) — 스모크의 긴 행 탐침이 self 슬롯의 swe_pivot 행으로 정의돼 있다 |
+| 레시피 · 블렌드 · routing | `mopd2_alpha.yaml` · `mopd2_v1` | `mopd2_swe_alpha.yaml` · `mopd2_swe_v1` (`build_mopd2_blend.py --swe-rows -1`) |
+| 판정기가 고르는 teacher 표 | routing 의 경로 집합 = `TEACHERS` | routing 의 경로 집합 = `TEACHERS_SWE`. 두 표 어느 쪽도 아니면 rc 1 |
+| ① 완료 | `opd_teacher_nodes:4 = total_nodes:6` · 예약 줄 4 | `opd_teacher_nodes:5 = total_nodes:7` · 예약 줄 5 |
+| ② 배치 | `check_placement.py --gen-gpus 4 --teachers 4` | `--gen-gpus 3 --teachers 5` — 학습 한 노드 8 장, 생성 3 장과 teacher 5 × 1 장이 다른 노드 |
+| ③ teacher 신원 | 액터 넷 — 적재 줄의 경로 | 액터 다섯 (SWE 액터의 대표 agent = swe_pivot). **SWE 슬롯은 `--fresh-slot`**: (가) SWE 액터의 같은 (노드, pid) 에 이 런의 변환 저장 줄 `successfully saved checkpoint from iteration 0 to …mcore_ckpt/model_<SWE 경로>` 가 있어야 한다 — 없으면 런 전에 있던 캐시를 읽은 것이라 FAIL (나) 드라이버 로그의 `[teacher_logprob] group=swe_pivot_… samples=N` 합 ≥ 덤프의 swe 슬롯 행 수 — 모자라면 그 행을 다른 teacher 그룹이 채점한 것이라 FAIL (다) routing 에서 SWE 경로에 배정된 agent 는 swe_pivot 하나 (아니면 rc 1) |
+| swe_pivot 행 | self 슬롯 — 잡음 기준 ④ | swe 슬롯 — 실제 슬롯 기준 ⑤ ⑥ 과 agent 단위 잡음 한도 |
+| self 슬롯의 agent | 10 | 9 |
+
+- **블렌드.** `mopd2_swe_v1` 61,440 행 + 검증 256 행. swe_pivot 학습 2,211 행 (3.6%) + 검증 9 행 — MOPD1 이 쓰지 않았고 프롬프트 32,768 이하인 풀 2,222 행 중 2,220 행 (2 행은 여유) · 나머지 도구 행 2,699 (4.39%). 도구 몫 밖의 agent 27 종은 `mopd2_v1` 과 행 집합이 같다 (과제 키 대조). routing 은 swe_pivot 한 줄만 다르다.
+- **표본.** step 1 ~ 3 (1,536 행) 의 swe_pivot 행 기대 55. `mopd2/s1` 첫 3 step 실측은 18 행 · 생성 3,608 토큰 (행당 200) → 기대 약 11,000 토큰으로 ⑤ 의 2,000 을 넘는다.
+- **기동 전 점검 (추가).** `$NRL_ROOT/mcore_ckpt/model_<hf_s8/hf_step_00052 경로>` 변환 캐시가 **없어야 한다** (12-14 23:55 없음 — 새 경로다). mtime 비교는 쓰지 않는다. 있으면 기동하지 않고 보고한다 — 판정기의 `--fresh-slot` (가) 가 사후에 같은 것을 FAIL 로 잡는다. 반출본이 검토 때 그대로인지도 본다 — safetensors 9 개의 mtime 12-14 23:37:45 ~ 23:38:41 · `rl_export.json` 의 `step_dir` = `…/teacher_swe_e2e/ckpt_s8/step_52` (검토 2 단계 R1: 판정은 반출본의 내용을 보지 않는다). 반출본은 12-14 23:40, 시작점 대조 텐서 14,181 · 오류 0, 학생 (`mopd1/hf_step_00120`) 과의 가중치 거리 (표본 텐서 134 개의 상대 Frobenius) 5.8e-4 — 혼합 6.7e-4 · workplace 6.6e-4 와 같은 크기다 (검토 측정).
+- **명령** (teacher 넷 절의 명령에서 달라지는 것만). W&B 는 새 id 를 준다 — `mopd2_s1` 의 `++logger.wandb.id` 를 복사하면 `resume=allow` 로 그 런에 섞인다. 줄 중복 제거의 허용 정규식에 저장 줄을 더한다 (검토 2 단계 R4) — 저장 줄은 숫자가 든 단어가 지워진 키가 teacher · 학습 저장 줄끼리 같아, 출처 셋이 5 초 안에 겹치면 가운데 줄이 사라진다 (거짓 FAIL 쪽). 값이 `launch.sh` → `clean_run.sh` 를 거쳐 그대로 가는 것은 12-15 01:0x 에 CPU 로 확인했다.
+
+```bash
+# 기동 직전 — W&B 이어 붙이기 (alpha CLAUDE.md 레시피 규약): 읽기만 → --apply → --verify
+… wandb_seed_from_run.py --project alpha-rl --entity <entity> --source-id <MOPD1 런 id> --upto 120 --new-id mopd2_<tag> --name mopd2_<tag> --group mopd2 [--apply | --verify]
+RECIPE=examples/configs/alpha/mopd2_swe_alpha.yaml DATA=<mopd_blends>/mopd2_swe_v1.jsonl VAL=<mopd_blends>/mopd2_swe_v1_val.jsonl \
+CKPT=<repo>/results/alpha/mopd2/ckpt_<tag> EXTRA_ENV="RAY_DEDUP_LOGS_ALLOW_REGEX=successfully.(loaded|saved).checkpoint" \
+examples/configs/alpha/runs/launch.sh mopd2 <새 tag> env.should_log_nemo_gym_responses=false \
+  ++logger.wandb.id=mopd2_<tag> ++logger.wandb.resume=allow ++logger.wandb.step_offset=120
+# 기동 직후 — --mode ms2 (ms1 은 이 변형에서 rc 1)
+… judge_mopd2_smoke.py --mode ms2 --log-only --routing <mopd_blends>/mopd2_swe_v1.routing.yaml --driver-log results/alpha/mopd2/<tag>.log --driver-ip <IP>
+# step 1 중 — 배치
+… check_placement.py --gen-gpus 3 --teachers 5 --actors-out results/alpha/mopd2/<tag>_teacher_actors.json
+# Step 4 진입 뒤 — 판정, 그 뒤 sandbox 대조
+… judge_mopd2_smoke.py --mode ms2 --routing <mopd_blends>/mopd2_swe_v1.routing.yaml --driver-log results/alpha/mopd2/<tag>.log \
+    --teacher-actors results/alpha/mopd2/<tag>_teacher_actors.json --driver-ip <IP> 'results/alpha/mopd2/<tag>/exp_*/train_data_step[1-3].jsonl'
+```
+- **음성 대조** (`mopd2_smoke_selftest.py` 의 "다섯 teacher" 사례 25, `--routing-swe`): 건강 → PASS · SWE teacher 가 학생 수준 (변환 줄 · 채점 줄은 정상) → 증거 부족 · SWE teacher 가 학생 경로를 올림 · SWE ↔ 혼합 뒤바뀜 · SWE 적재 줄 없음 · SWE 액터 없음 · SWE teacher 손상 (균등 분포) · 레시피가 swe_pivot 을 학생 자신에게 보냄 · swe_pivot 행 없음 · 생성 토큰 부족 · SWE 슬롯을 인자에서 뺌 · self 슬롯 편향 · 다른 블렌드를 읽음 · teacher 넷의 routing 으로 다섯 teacher 런을 판정 → 각각 그 사유로 FAIL · 다섯 teacher routing 을 `ms1` 로 판정 → rc 1. 검토 M1 · L2 뒤에 더한 것: 변환 저장 줄 없음 · 낡은 캐시의 학생 가중치 (저장 줄 없음 + 학생 수준 차이 — 고치기 전에는 "증거 부족") · 저장 줄이 다른 pid · 다른 경로를 변환 · SWE 그룹 채점 줄 0 · self 그룹이 채점 (채점 줄 0 + 학생 수준 차이) · 채점 줄 17 < 행 18 → FAIL · 채점 줄 18 = 행 18 → PASS · `--fresh-slot` 을 뺀 명령은 낡은 캐시를 PASS 시킨다 (그 인자가 검사를 싣는다는 대조) · SWE 경로에 다른 agent 도 배정한 routing → rc 1.
+- **한계.** (가) SWE teacher − 학생 차이의 크기는 미측정이다. teacher 는 학생 계열 (mopd1 120 → `s4` 40 → `s6` 35 → `s8` 52) 에서 E2E SWE 로 학습했고 피벗 행은 그 학습 분포가 아니다 — ⑥ 이 "증거 부족" (rc 2) 으로 나올 수 있다. ③ 의 적재 줄은 경로 문자열만 본다 — 그래서 `--fresh-slot` 이 낡은 변환 캐시와 다른 그룹의 채점을 FAIL 로 가른다. 그 뒤에 남는 rc 2 는 "이 런이 반출본에서 변환한 SWE teacher 가 swe 행을 채점했고 그 점수가 학생과 구분되지 않는다" 이다 — 판정 출력의 swe 슬롯 평균 \|차이\| 를 self 슬롯 (0.02 수준) 과 나란히 보고한다 (0 이면 점수 손상이다). (마) 실제 슬롯의 일부 행만 손상된 경우는 슬롯 평균에 묻힌다 — 합성 swe 54 행 중 균등 분포 2 행 · 차이 0 인 5 행은 PASS, 균등 3 행부터 FAIL (검토 L1). teacher 넷의 실제 슬롯도 같은 구조다. 행 단위 검사는 넣지 않았다 (행별 비율의 자연 분포를 잰 적이 없다). swe_pivot 은 블렌드에서 가장 긴 행이다 (총 길이 중앙 17,623 · 30K 초과 10%). (나) 생성 3 장 배치는 MOPD1 · teacher 넷 런이 쓴 적이 없다 — ① ② 가 첫 step 에 확인하고 처리량은 step 주기로 본다. (다) 스모크 방식이 없다 — 본 런 첫 3 step 이 유일한 판정이다. (라) teacher 넷 정의의 한계는 그대로 남는다. (바) **rc 2 로 남는 고장 둘** (검토 2 단계 R1 · R2 — 판정이 자동으로 가르지 않는다): 반출본 자체가 학생 가중치인 경우 (저장 줄 · 채점 줄이 진짜여도 rc 2) 와 차이가 정확히 0 인 경우. rc 2 가 나오면 swe 슬롯 평균 \|차이\| 를 self 슬롯과 나란히 보고하고, 학생 (`mopd1/hf_step_00120`) 과의 가중치 거리를 CPU 로 다시 재서 함께 보고한다. "실제 슬롯의 평균 \|차이\| 가 self 슬롯 하한의 절반 미만이면 FAIL" 은 넣지 않았다 (판정 논리 변경 — 넣으면 재검토 대상). (사) **채점 줄 검사는 하한이다** (R3) — 행과 줄을 하나씩 잇지 않는다. 합성 swe 18 행 중 2/3 가 학생 수준이어도 채점 줄이 18 이면 PASS 다. 행을 teacher 그룹에 보내는 것은 agent 이름 사전 조회 한 번이라 (`opd.py` · `trajectory_collector.py`) agent 단위로 전부 가거나 전부 안 간다 — 부분 오배정의 기전은 코드에 없다. 로그 전체의 채점 줄을 세므로 판정을 늦게 돌릴수록 하한이 느슨해진다 (`mopd2/s1` 의 Step 4 머리글 시점 여유 1.34 ~ 1.6 배) — 판정은 Step 4 진입 직후에 돌린다. (아) **줄 손실은 거짓 FAIL 쪽뿐이다** (R4) — 저장 줄이 줄 중복 제거에 묶이거나, 한 줄에 채점 출력이 둘 붙어 첫째만 세는 경우 (`mopd2/s1` 6,616 회 중 10 줄). 수집기가 재시작해 pid 가 바뀌면 채점 줄이 묶인다. (자) `--fresh-slot` 에 `--no-identity` 를 함께 주면 새 검사가 조용히 빠진다 — 판정 명령 (`judge_mopd2_smoke.py`) 은 `--no-identity` 를 쓰지 않는다 (R5).
+- **독립 검토 (새 에이전트 · Opus xhigh · 읽기 전용).**
+  - **1 단계 (2026-12-14 23:52 ~ 12-15 00:17)**: 판정 **보완 필요**. 검증자가 직접 확인한 것: 음성 대조 101/101 · teacher 넷 `build_args` 8 조합이 HEAD 판과 동일 · `mopd2/s1` 재판정 출력 바이트 동일 · 블렌드 두 판 (`--swe-rows 0` · `-1`) 재빌드가 바이트 동일 · 레시피 해석 차이 6 개 (teacher · `num_nodes` · 데이터 경로 둘 · swe_pivot 배정 · 생성 GPU) · `grpo.py` 배치 산술 (학습 8 · 생성 3 · teacher 5, 학습 배치 그룹이 teacher 예약보다 먼저) · swe 행 표본 (이항 평균 55.3 · 표준편차 7.3, 생성 토큰 < 2,000 은 200,000 회 중 0 회).
+    - **M1 (중간)** SWE 슬롯의 "증거 부족" 이 고장 (SWE 경로 이름 아래 학생 가중치 — 낡은 변환 캐시 · swe 행이 self 그룹으로 · 차이 전부 0) 과 정상을 가르지 못한다. `mopd2/s1` 실제 덤프 (swe 18 행 = 학생 가중치 채점) + 위조 로그로 rc 2 재현 → `--fresh-slot` (변환 저장 줄 + 채점 줄 수) · 기동 전 점검을 "캐시 없음" 으로 · 한계 문장 정정. 채점 줄 검사는 검증자의 최소 수정에 없던 것을 내가 더했다 (swe 행이 self 그룹으로 가는 경우).
+    - **L1** 일부 행 손상 → 한계 (마) 로 기록, 판정에는 넣지 않음. **L2** routing 과 레시피가 함께 틀리면 PASS → SWE 경로의 agent 집합 검사. **L3** "풀 2,222 전부" 정정 · 오류 문구. **L4** W&B id · 명령 예시.
+    - 검증자가 확인하지 못한 것: SWE teacher − 학생 차이의 실제 크기 (GPU 필요) · 생성 3 장 배치의 실제 기동 · SWE teacher 의 긴 행 메모리 (self teacher 실측에서 외삽) · OPD 내부가 swe 행을 SWE 그룹에 보내는지 (→ 채점 줄 검사) · 데이터로더 순서 재현.
+  - **2 단계 (2026-12-15 00:31 ~ 00:58)**: 판정 **신뢰 가능** — 반론 R1 ~ R5 는 모두 낮음이고 "아무것도 고치지 않아도 판정을 막지 않는다". 판정 코드는 검토받은 그대로 두고 문서만 반영했다 (한계 (바) ~ (자) · 기동 전 점검 · 명령).
+    - M1 의 고장 셋 중 둘이 rc 1 로 바뀌었다 — `mopd2/s1` 실제 덤프 + 로그 사본 위조: 저장 줄 · 채점 줄 없음 rc 1 · 채점 줄 없음 rc 1 · 채점 줄 17 < 행 18 rc 1. 저장 줄 + 채점 줄 18 + 학생 가중치 채점 → rc 2 (= 반출본 내용이 학생에 가까운 경우만 남는다, R1). 차이 전부 0 은 rc 2 로 남는다 (R2).
+    - 검증자가 직접 돌린 것: 음성 대조 111/111 · 저장 줄 정규식 양성 8/8 (`[rank=0]` · `ip=` · `__hfovr_` · 공백 · 앞줄에 붙음 · `[repeated 2x]` · `/iter_0000000`) · 음성 6/6 (저장 줄 없음 · 다른 경로 · 다른 pid · iteration 10 · "Checkpoint already exists" 만 · 같은 pid 의 다른 노드) · Ray 줄 중복 제거 시뮬레이션 (설치된 판의 코드) · teacher 넷 회귀 없음 (`build_args` 8 조합 · `s1` 재판정 본문 동일).
+    - 건강한 런의 거짓 FAIL: 채점은 버퍼에 넣기 전에 끝나고 버퍼는 꺼낸 그룹을 지우므로 채점 줄 ≥ 덤프 행이 구조적으로 성립한다. `mopd2/s1` 의 Step 4 머리글 시점: calendar 519 ≥ 374 · instruction_following 639 ≥ 477 · mcqa 897 ≥ 655 · workplace 48 ≥ 30. 변환한 teacher 셋의 저장 줄은 모두 적재 줄과 같은 pid 다 (`s1.log` 2178 ↔ 2227 · 2199 ↔ 2223 · 2232 ↔ 2251).
+    - L1 (일부 행 손상) 을 한계로만 둔 것은 판정을 막지 않는다 — teacher 넷의 실제 슬롯도 같은 구조로 4 단계에서 "신뢰 가능" 을 받았다. 검증자가 행별 자연 분포를 쟀다: `mopd2/s1` step 1 ~ 3 의 실제 슬롯 881 행에서 행별 최대 confident_bad 0.065 · clip 0.092, 0.3 을 넘는 행 0 — 행 단위 기준을 넣을 여유는 있다 (선택, 넣으면 재검토 대상).
+    - 확인하지 못한 것: SWE teacher − 학생 차이의 실제 크기 (rc 2 가 나올 확률, GPU 필요) · SWE teacher 의 긴 행 메모리 · 생성 3 장 배치의 실제 기동 · 수집기 · 액터 재시작 때의 로그 줄 (코드와 시뮬레이션으로만).
+
 ## 커널·데이터 (K·D)
 
 | # | 게이트 | 도구 | 기준 | 결과 |

@@ -34,6 +34,7 @@ Nemotron-3-Ultra 레시피(이 리포 `examples/nemo_gym/nemotron-3-ultra/`, 구
 | `teacher_general_alpha.yaml` | 1차 General (chat · IF) teacher — **step 640 = General teacher** | 결정 18·19·50~54 |
 | `mopd1_alpha.yaml` | **MOPD1** — 학생 Code·Math 1단계 282 · teacher General 640 · STEM 735 · Code·Math 228 · 도구 400, 512 × 120 step · 시퀀스 평균 손실 · warmup 3 · lr 3e-6. 본 런 `mopd1/s3` (2026-11-10~11, 성공) | 결정 55~58 · `docs/GATES.md` MS1 · MS2 · 결과 `docs/study/benchmark_results.md` §0.5 |
 | `mopd2_alpha.yaml` | **MOPD2** — 학생 MOPD1 120 · teacher General 640 · 혼합 `s2` 90 (calendar · 구조화 출력 v4 · IPI) · workplace 114 · 학생 자신 (STEM · 코드 · 수학 · 단일 스텝 도구), 학습 설정은 `mopd1_alpha.yaml` 상속. 블렌드 `mopd2_v1.jsonl` 61,440 행. 2026-12-14 CPU 준비 (미기동) | 결정 114 · 115 · `docs/GATES.md` "MS1 · MS2 의 MOPD2 적용" · `docs/RL_DATA.md` §9 |
+| `mopd2_swe_alpha.yaml` | **MOPD2 teacher 다섯 변형** (결정 117) — `mopd2_alpha.yaml` 상속 + SWE teacher `teacher_swe_e2e` `s8` step 52 (swe_pivot 행 채점) · `cluster.num_nodes: 7` · 생성 3 장 + teacher 5 장. 블렌드 `mopd2_swe_v1.jsonl` 61,440 행 (swe_pivot 2,211 = 3.6%). 2026-12-15 CPU 준비 (미기동 — 기동은 승인 대상) | 결정 117 · `docs/GATES.md` "MS2 의 teacher 다섯 변형" |
 
 ## 디렉토리
 
@@ -58,9 +59,9 @@ Nemotron-3-Ultra 레시피(이 리포 `examples/nemo_gym/nemotron-3-ultra/`, 구
 | `tools/export_rl_hf.sh` | **RL 체크포인트 → Pai 호환 HF 반출은 이것으로만** (G6). 변환 → 메타데이터 시작점 복사 → `compare_hf_weights.py` 대조. 변환기 출력 그대로는 Pai 가 토크나이저를 못 읽는다 |
 | `tools/compare_hf_weights.py` · `tools/compare_hf_forward.py` | 반출 HF ↔ 시작점 대조: 텐서·동결·dtype (CPU) · Pai 환경 config·토크나이저·forward + 잡음 바닥 통제 (G6) |
 | `tools/build_mopd1_blend.py` · `tools/build_mopd1_smoke_blend.py` | MOPD1 블렌드 (teacher RL 블렌드 재사용 30 / 30 / 15+15 / 10%, 중복 · teacher 검증셋 · 벤치 오염 제거, 프롬프트 32,768 상한) → `mopd1_v1.jsonl` + `.routing.yaml` · 스모크 블렌드 192 행 |
-| `tools/build_mopd2_blend.py` · `tools/build_mopd2_smoke_blend.py` | MOPD2 블렌드 (결정 115 의 몫 — General 30 · calendar 10 · 구조화 출력 v4 13 · IPI · workplace 전부 · STEM 15 · 코드 10 · 수학 10 · 도구 8%, 1 차 도메인은 MOPD1 이 안 쓴 행) → `mopd2_v1.jsonl` + `.routing.yaml` · 스모크 블렌드 192 행 (agent 30 종 전부 + 긴 행 2) |
+| `tools/build_mopd2_blend.py` · `tools/build_mopd2_smoke_blend.py` | MOPD2 블렌드 (결정 115 의 몫 — General 30 · calendar 10 · 구조화 출력 v4 13 · IPI · workplace 전부 · STEM 15 · 코드 10 · 수학 10 · 도구 8%, 1 차 도메인은 MOPD1 이 안 쓴 행) → `mopd2_v1.jsonl` + `.routing.yaml` (`--swe-rows -1` 은 도구 몫 안에서 swe_pivot 을 SWE teacher 슬롯으로 떼어 `mopd2_swe_v1`) · 스모크 블렌드 192 행 (agent 30 종 전부 + 긴 행 2) |
 | `tools/analyze_mopd_smoke.py` | MOPD 게이트 MS1 · MS2 판정기 (CPU) — teacher 슬롯별 차이 · 잡음 바닥 · teacher 손상 · teacher 신원 (적재 줄 ↔ Ray 액터 · 런이 쓴 라우팅 ↔ routing 파일) · 턴 상한 · 도구 실행 (2026-12-14 추가) |
-| `tools/judge_mopd2_smoke.py` · `tools/mopd2_smoke_selftest.py` | MOPD2 판정 명령 (슬롯 · 턴 상한 · 도구 기준을 한 곳에 고정해 `analyze_mopd_smoke.py` 를 부른다) · 그 명령의 음성 대조 34 종 (합성 덤프, CPU) |
+| `tools/judge_mopd2_smoke.py` · `tools/mopd2_smoke_selftest.py` | MOPD2 판정 명령 (슬롯 · 턴 상한 · 도구 기준을 한 곳에 고정해 `analyze_mopd_smoke.py` 를 부른다) · 그 명령의 음성 대조 111 건 (합성 덤프, CPU — teacher 넷 86 + 다섯 teacher 25). routing 이 SWE teacher 를 포함하면 `--mode ms2` 만 받고 SWE 슬롯에 `--fresh-slot` (이 런의 변환 저장 줄 + 채점 줄 수) 을 붙인다 |
 | `tools/analyze_mopd_slots.py` | MOPD 덤프의 teacher 슬롯별 step 추이 (CPU) — 시퀀스 · 토큰 평균 차이 · 길이 · 잘림 · 손실 집계 기대값 |
 | `tools/paired_bench_compare.py` | 같은 문항 짝지은 벤치 비교 (CPU) — Pai lm_eval 표본 · LCB 롤아웃, Bonferroni 구간 |
 | `runs/check_placement.py` · `runs/sample_gpu_layout.py` | 런 중 배치 그룹 → 노드 · GPU 배치 판정 + teacher 액터 (pid · 노드) 저장 (MS2 ①②) · 노드별 GPU 메모리 표본 |

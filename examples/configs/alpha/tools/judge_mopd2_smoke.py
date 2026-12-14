@@ -1,7 +1,10 @@
 """MOPD2 스모크 (MS1) · 본 런 첫 step (MS2) 판정 명령 — analyze_mopd_smoke.py 를 부르는 인자를 한 곳에 고정한다 (GATES.md "MS1 · MS2 의 MOPD2 적용").
 
 슬롯은 build_mopd2_blend.TEACHERS 에서 읽는다: 학생 자신 (self) = 잡음 슬롯, 나머지 셋 (general · mixed · workplace) = 실제 슬롯.
-routing 의 경로 집합이 TEACHERS 와 다르면 판정하지 않고 실패한다. 음성 대조 (mopd2_smoke_selftest.py) 도 이 스크립트를 부른다 — 대조와 실제 판정이 같은 명령을 탄다.
+routing 의 경로 집합이 TEACHERS_SWE (넷 + SWE teacher, 결정 117) 와 같으면 swe 도 실제 슬롯이다 — 그 변형은 --mode ms2 만 받는다 (swe_pivot 행이
+실제 슬롯으로 옮겨 가 ms1 의 긴 행 탐침이 정의되지 않는다). SWE 슬롯에는 --fresh-slot 을 더한다: SWE teacher 는 학생 계열이라 차이가 잡음 바닥에
+가까울 수 있고 ("증거 부족"), 그 판정은 낡은 변환 캐시 · 다른 teacher 그룹의 채점과 구분되지 않는다 — 이 런의 변환 저장 줄과 채점 줄 수로 가른다
+(2026-12-15 검토 M1). SWE 경로에 배정된 agent 는 swe_pivot 하나여야 한다 (L2). routing 의 경로 집합이 두 표 어느 쪽과도 다르면 판정하지 않고 실패한다. 음성 대조 (mopd2_smoke_selftest.py) 도 이 스크립트를 부른다 — 대조와 실제 판정이 같은 명령을 탄다.
 
 고정 인자와 출처:
   --noise-slot <self>          학생의 시작 체크포인트를 teacher 로 올린 슬롯. step 1 에는 가중치가 같고 step 2 · 3 은 warmup (lr 1e-7 → 2e-6) 두 번 뒤다.
@@ -107,16 +110,32 @@ def effort_agents(blend_path):
 def build_args(mode, routing_path, driver_log, teacher_actors, driver_ip, dumps, tokenizer=None, log_only=False):
     routing = yaml.safe_load(open(routing_path)) or {}
     paths = set(routing.values())
-    if paths != set(B.TEACHERS.values()):
-        raise SystemExit(f"routing 의 teacher 경로가 build_mopd2_blend.TEACHERS 와 다르다: {sorted(paths ^ set(B.TEACHERS.values()))}")
+    # teacher 표는 routing 의 경로 집합으로 고른다 — 넷 (mopd2_v1) 이거나 SWE teacher 를 더한 다섯 (mopd2_swe_v1, 결정 117). 그 밖은 사용법 오류.
+    fresh = []
+    if paths == set(B.TEACHERS.values()):
+        teachers, real = B.TEACHERS, ("general", "mixed", "workplace")
+    elif paths == set(B.TEACHERS_SWE.values()):
+        if mode != "ms2":  # ms1 의 긴 행 탐침 (--require-long) 은 잡음 슬롯의 swe_pivot 행으로 정의됐다 — 다섯 teacher 에서는 그 행이 실제 슬롯이다
+            raise SystemExit("SWE teacher 변형 (teacher 다섯) 은 --mode ms2 (본 런 첫 3 step) 판정만 정의돼 있다")
+        teachers, real = B.TEACHERS_SWE, ("general", "mixed", "workplace", "swe")
+        swe_agents = {ag for ag, path in routing.items() if path == teachers["swe"]}
+        if swe_agents != {B.SWE_AGENT}:  # routing 파일과 레시피가 함께 틀린 경우 — 정합 검사 (런 라우팅 = routing) 는 이것을 못 본다 (검토 L2)
+            raise SystemExit(f"SWE teacher 에 배정된 agent 가 {{{B.SWE_AGENT}}} 가 아니다: {sorted(swe_agents)}")
+        fresh = [teachers["swe"]]
+    else:
+        raise SystemExit("routing 의 teacher 경로가 build_mopd2_blend.TEACHERS · TEACHERS_SWE 어느 쪽과도 다르다 — "
+                         f"TEACHERS 와의 차이 {sorted(paths ^ set(B.TEACHERS.values()))} · TEACHERS_SWE 와의 차이 {sorted(paths ^ set(B.TEACHERS_SWE.values()))}")
     missing = sorted((set(TURN_CAPS) | set(TOOL_AGENTS) | set(TOOL_RECORD) | set(REWARD_AGENTS) | {REF_BAND[mode][0]}) - set(routing))
     if missing:
         raise SystemExit(f"routing 에 없는 agent: {missing}")
-    args = list(dumps) + ["--routing", routing_path, "--noise-slot", B.TEACHERS["self"], "--real-ratio-min", "0",
+    args = list(dumps) + ["--routing", routing_path, "--noise-slot", teachers["self"], "--real-ratio-min", "0",
                           "--require-long", "1" if mode == "ms1" else "0", "--default-turn-cap", "1",
-                          "--tokenizer", tokenizer or B.TEACHERS["self"], "--driver-ip", driver_ip]
-    for name in ("general", "mixed", "workplace"):
-        args += ["--real-slot", B.TEACHERS[name]]
+                          "--tokenizer", tokenizer or teachers["self"], "--driver-ip", driver_ip]
+    for name in real:
+        args += ["--real-slot", teachers[name]]
+    if not log_only:  # 새 teacher 슬롯 (SWE) — 이 런의 변환 저장 줄 + 채점 줄 수 (검토 M1). --log-only 는 신원을 보지 않는다
+        for path in fresh:
+            args += ["--fresh-slot", path]
     for ag, cap in sorted(TURN_CAPS.items()):
         args += ["--turn-cap", f"{ag}={cap}"]
     for ag, frac in sorted(TOOL_AGENTS.items()):

@@ -5,8 +5,11 @@
 FAIL 하면 대조 실패로 센다 (FAIL · INSUFFICIENT 줄마다 그 경우에 허용한 사유여야 한다).
 
   $NRL_ROOT/clean_run.sh $NRL_ROOT/venv-driver/bin/python -I examples/configs/alpha/tools/mopd2_smoke_selftest.py <빈 디렉토리> \
-      [--routing <mopd_blends>/mopd2_v1.routing.yaml] </dev/null
+      [--routing <mopd_blends>/mopd2_v1.routing.yaml] [--routing-swe <mopd_blends>/mopd2_swe_v1.routing.yaml] </dev/null
 종료 코드 0 = 전부 기대대로.
+
+teacher 다섯 변형 (SWE teacher, 결정 117) 의 사례는 이름이 "다섯 teacher" 로 시작하고 --routing-swe 의 라우팅 · 다섯 teacher 의 건강한 입력으로 돈다
+(swe_pivot 행이 실제 슬롯). 그 라우팅 파일이 없으면 건너뛰지 않고 실패한다. 나머지 사례는 teacher 넷 그대로다.
 """
 
 import argparse
@@ -32,7 +35,8 @@ IF, CAL, SO4 = "instruction_following_simple_agent", "calendar_simple_agent", "s
 IPI, WPA = "indirect_prompt_injection_simple_agent", "workplace_assistant_simple_agent"
 MCQA, CODE, NST = "mcqa_simple_agent", "code_gen_simple_agent", "ns_tools_simple_agent"
 SWE = "swe_pivot_single_step_tool_use_with_argument_comparison_agent"
-ALIAS = {"general": IF, "mixed": CAL, "workplace": WPA, "self": MCQA}  # teacher 액터 이름에 쓰이는 대표 agent
+ALIAS = {"general": IF, "mixed": CAL, "workplace": WPA, "self": MCQA, "swe": SWE}  # teacher 액터 이름에 쓰이는 대표 agent
+T5 = B.TEACHERS_SWE  # teacher 다섯 (넷 + swe) — 넷의 경로는 B.TEACHERS 와 같다
 
 
 def gap(rng, kind, p):
@@ -108,7 +112,8 @@ def bodies(tok):
     return {k: tok("\n" + v + "\n", add_special_tokens=False)["input_ids"] for k, v in BODY_TEXT.items()}
 
 
-def healthy(rng, tok):
+def healthy(rng, tok, five=False):
+    """five = teacher 다섯 변형: swe_pivot 행이 SWE teacher (실제 슬롯) 의 행이다 — 매 step 6 행 (블렌드 3.6% 의 64 행 축소판), 긴 행 없음."""
     bd = bodies(tok)
 
     def multi(agent, kind, calls, glen=60, ok="ok_w", err=None, rate=0.0):
@@ -125,7 +130,9 @@ def healthy(rng, tok):
         rows += [make_row(rng, MCQA, "noise", [200]) for _ in range(8)]
         rows += [make_row(rng, CODE, "noise", [400]) for _ in range(6)]
         rows += [multi(NST, "noise", rng.choice([1, 2, 5]), 80, ok="ok_n") for _ in range(2)]
-        if step == 0:
+        if five:
+            rows += [make_row(rng, SWE, "real", [200], n_prompt=3000) for _ in range(6)]
+        elif step == 0:
             rows += [make_row(rng, SWE, "noise", [450], n_prompt=56800) for _ in range(2)]
         rng.shuffle(rows)
         steps.append(rows)
@@ -148,9 +155,13 @@ def write_dumps(d, steps):
                 idx += 1
 
 
-def identity_spec():
+def identity_spec(five=False):
     """teacher 별 (pid, 적재 경로) — 건강한 상태."""
-    return {name: {"pid": 101 + i, "loaded": [B.TEACHERS[name]], "actor": True} for i, name in enumerate(("general", "mixed", "workplace", "self"))}
+    names = ("general", "mixed", "workplace", "self") + (("swe",) if five else ())
+    spec = {name: {"pid": 101 + i, "loaded": [T5[name]], "actor": True} for i, name in enumerate(names)}
+    if five:  # 새 teacher 슬롯: 이 런이 변환해 캐시를 쓴 줄 (같은 pid) + 그 그룹의 채점 줄 (덤프의 swe 행 18 보다 많다 — 뒤 step 의 수집분)
+        spec["swe"].update(saved=[T5["swe"]], scored=40)
+    return spec
 
 
 def write_identity(d, spec, routing, data_path, config_line=True, extra_lines=(), logdir="same"):
@@ -166,6 +177,13 @@ def write_identity(d, spec, routing, data_path, config_line=True, extra_lines=()
              f"{cache}{B.TEACHERS['self'].replace('/', '_')} [ t 0/1, p 0/1 ] at iteration 0" for r in range(8)]  # 학생 워커 — 같은 경로, 다른 노드
     actors = []
     for name, s in spec.items():
+        # 실제 로그 (mopd2/s1.log:2178): 변환한 teacher 는 적재 줄 앞에 같은 pid 로 저장 줄을 남긴다. 캐시가 있던 teacher (self) 는 적재 줄뿐이다
+        for path in s.get("saved", ()):
+            lines.append(f"\x1b[36m(MegatronPolicyWorker pid={s.get('saved_pid', s['pid'])})\x1b[0m   successfully saved checkpoint from iteration       0 to "
+                         f"{cache}{path.replace('/', '_')} [ t 1/1, p 1/1 ]")
+        # 실제 로그 (mopd2/s1.log): 수집기가 샘플마다 teacher 그룹 이름 (= 액터 alias) 으로 채점 줄을 찍는다
+        lines += [f"\x1b[36m(AsyncTrajectoryCollector pid=611340, ip={TRAIN_IP})\x1b[0m [teacher_logprob] group={ALIAS[name]} samples=1 lock_wait=0.00s inference=0.43s"
+                  ] * s.get("scored", 0)
         for path in s["loaded"]:
             lines.append(f"\x1b[36m(MegatronPolicyWorker pid={s['pid']})\x1b[0m   successfully loaded checkpoint from {cache}{path.replace('/', '_')} "
                          "[ t 0/1, p 0/1 ] at iteration 0")
@@ -189,6 +207,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--routing", default=f"{G.AB}/mopd_blends/mopd2_v1.routing.yaml")
+    ap.add_argument("--routing-swe", default=f"{G.AB}/mopd_blends/mopd2_swe_v1.routing.yaml", help="teacher 다섯 변형의 라우팅 (\"다섯 teacher\" 사례가 쓴다)")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--only", help="이름에 이 문자열이 든 경우만 돌린다 (고칠 때의 빠른 확인용 — 기록하는 수치는 전체 실행)")
     a = ap.parse_args()
@@ -200,15 +219,18 @@ def main() -> int:
     bd = bodies(tok)
     routing = yaml.safe_load(open(a.routing))
     base = healthy(random.Random(20261214), tok)
+    routing5 = yaml.safe_load(open(a.routing_swe))  # 없으면 여기서 실패한다 (건너뛰지 않는다)
+    base5 = healthy(random.Random(20261215), tok, five=True)
 
     # (이름, 행 변형, 신원 변형, 인자 변형, 기대 rc, 허용 사유)
     cases = []
 
-    def case(name, rc, allow, rows=None, ident=None, args=None, mode="ms1", run_routing=None, data=None, log_lines=(), split=False, log_only=False, logdir="same"):
+    def case(name, rc, allow, rows=None, ident=None, args=None, mode="ms1", run_routing=None, data=None, log_lines=(), split=False, log_only=False, logdir="same",
+             five=False):
         """allow[0] = 반드시 나와야 하는 사유, 나머지 = 함께 나와도 되는 사유. split = step 3 덤프를 둘째 디렉토리에 둔다. log_only = 덤프 없이 로그만.
 
         logdir = 드라이버 로그의 로그 디렉토리 줄: "same" 덤프 디렉토리 · 다른 경로 · None 줄 없음."""
-        cases.append((name, rc, allow, rows, ident, args, mode, run_routing, data, log_lines, split, log_only, logdir))
+        cases.append((name, rc, allow, rows, ident, args, mode, run_routing, data, log_lines, split, log_only, logdir, five))
 
     f32 = lambda x: struct.unpack("f", struct.pack("f", x))[0]  # noqa: E731 — 덤프의 보상은 float32 다
     n_ipi = sum(max(A.gen_runs(r["mask"]), 2) - 1 for r in rows_of(base, IPI))  # set_bodies 가 만드는 IPI 도구 응답 수
@@ -404,15 +426,54 @@ def main() -> int:
     case("긴 행의 teacher 점수 0", 1, ["긴 샘플"], rows=each(SWE, lambda rng, r: regap(rng, r, "zero")))
     case("마스킹 행 2%", 1, ["sample_loss_mask"], rows=lambda s, rng: [r.update(slm=0.0) for r in rows_of(s, IF)[:4]])
 
+    # teacher 다섯 변형 (SWE teacher) — ms2 방식만 정의돼 있다. swe_pivot 행은 실제 슬롯 (T5["swe"]) 의 행이다
+    def five(name, rc, allow, **kw):
+        case("다섯 teacher — " + name, rc, allow, mode="ms2", five=True, **kw)
+
+    five("건강", 0, [])
+    five("SWE teacher 가 학생 수준 (신원은 정상)", 2, ["잡음 바닥", "실제 슬롯의 agent"], rows=each(SWE, lambda rng, r: regap(rng, r, "student")))
+    five("SWE teacher 가 학생 경로를 올림", 1, ["routing 과 다른 경로", "잡음 바닥", "실제 슬롯의 agent"],
+         rows=each(SWE, lambda rng, r: regap(rng, r, "student")), ident=lambda sp: sp["swe"].update(loaded=[T5["self"]]))
+    five("SWE ↔ mixed teacher 뒤바뀜", 1, ["routing 과 다른 경로"], ident=lambda sp: (sp["swe"].update(loaded=[T5["mixed"]]), sp["mixed"].update(loaded=[T5["swe"]])))
+    five("SWE teacher 적재 줄 없음", 1, ["신원 증거 부족"], ident=lambda sp: sp["swe"].update(loaded=[]))
+    five("teacher 액터 넷뿐 (SWE 액터 없음)", 1, ["신원 증거 부족", "채점 줄"], ident=lambda sp: sp["swe"].update(actor=False))  # 액터가 없으면 채점 줄도 못 맞춘다
+    five("SWE teacher 손상 (균등 분포)", 1, ["teacher logprob 손상"], rows=each(SWE, lambda rng, r: regap(rng, r, "uniform")))
+    five("레시피가 swe_pivot 을 학생 자신에게 보냄 (teacher 넷의 레시피로 띄움)", 1, ["런이 쓴 라우팅이"], run_routing=lambda r: dict(r, **{SWE: T5["self"]}))
+    five("swe_pivot 행 없음", 1, [f"실제 슬롯 {T5['swe']}: 생성 토큰"], rows=lambda s, rng: [rows.__setitem__(slice(None), [r for r in rows if r["agent"] != SWE]) for rows in s])
+    five("swe_pivot 생성 토큰 부족", 1, [f"실제 슬롯 {T5['swe']}: 생성 토큰"],
+         rows=lambda s, rng: [rows.__setitem__(slice(None), [r for r in rows if r["agent"] != SWE] + ([make_row(rng, SWE, "real", [200], n_prompt=3000)] if i == 0 else []))
+                              for i, rows in enumerate(s)])
+    five("SWE 슬롯을 인자에서 뺌", 1, ["어디에도 없다", "--fresh-slot"], args=drop_pair("--real-slot", T5["swe"]))
+    # 검토 M1 (2026-12-15): SWE 슬롯의 "증거 부족" 이 낡은 변환 캐시 · 다른 teacher 그룹의 채점과 구분돼야 한다
+    student = each(SWE, lambda rng, r: regap(rng, r, "student"))
+    five("SWE 변환 저장 줄 없음 (런 전의 캐시를 읽음)", 1, ["신원 증거 부족"], ident=lambda sp: sp["swe"].update(saved=[]))
+    five("낡은 캐시의 학생 가중치 (SWE 경로 이름 · 저장 줄 없음 · 차이는 학생 수준)", 1, ["신원 증거 부족", "잡음 바닥", "실제 슬롯의 agent"], rows=student,
+         ident=lambda sp: sp["swe"].update(saved=[]))
+    five("SWE 변환 저장 줄이 다른 pid 의 것", 1, ["신원 증거 부족"], ident=lambda sp: sp["swe"].update(saved_pid=999))
+    five("SWE 워커가 다른 경로를 변환 (학생 경로)", 1, ["신원 증거 부족"], ident=lambda sp: sp["swe"].update(saved=[T5["self"]]))
+    five("swe 행을 다른 teacher 그룹이 채점 (SWE 그룹 채점 줄 0)", 1, ["채점 줄"], ident=lambda sp: sp["swe"].update(scored=0))
+    five("swe 행을 self 그룹이 채점 (채점 줄 0 · 차이는 학생 수준)", 1, ["채점 줄", "잡음 바닥", "실제 슬롯의 agent"], rows=student,
+         ident=lambda sp: (sp["swe"].update(scored=0), sp["self"].update(scored=60)))
+    five("SWE 그룹 채점 줄이 덤프의 swe 행보다 적음", 1, ["채점 줄"], ident=lambda sp: sp["swe"].update(scored=17))
+    five("SWE 그룹 채점 줄이 덤프의 swe 행 수와 같음 (하한)", 0, [], ident=lambda sp: sp["swe"].update(scored=18))
+    five("--fresh-slot 을 인자에서 뺌 (낡은 캐시를 못 본다 — 판정 명령이 이 인자를 주는지의 대조)", 0, [], args=drop_pair("--fresh-slot", T5["swe"]),
+         ident=lambda sp: sp["swe"].update(saved=[], scored=0))
+    five("self 슬롯 편향 (swe_pivot 은 실제 슬롯이라 빠진다)", 1, ["잡음 슬롯"], rows=lambda s, rng: [regap(rng, r, "biased") for ag in (MCQA, CODE, NST) for r in rows_of(s, ag)])
+    five("다른 블렌드를 읽음 (teacher 넷의 블렌드)", 1, ["학습 데이터"], data=a.routing[:-len(".routing.yaml")] + ".jsonl")
+    # teacher 넷의 라우팅으로 다섯 teacher 런을 판정 — 판정 명령의 routing 을 잘못 준 경우
+    case("teacher 넷의 routing 으로 다섯 teacher 런을 판정", 1, ["런이 쓴 라우팅이"], mode="ms2",
+         rows=lambda s, rng: [rows.__setitem__(slice(None), [r for r in rows if r["agent"] != SWE]) for rows in s], run_routing=lambda r: dict(r, **{SWE: T5["swe"]}))
+
     bad = 0
-    expect_data = a.routing[:-len(".routing.yaml")] + ".jsonl"
     ran = 0
-    for n, (name, want, allow, rows_fn, ident_fn, args_fn, mode, rr_fn, data, log_lines, split, log_only, logdir) in enumerate(cases):
+    for n, (name, want, allow, rows_fn, ident_fn, args_fn, mode, rr_fn, data, log_lines, split, log_only, logdir, is5) in enumerate(cases):
+        rt_path, rt = (a.routing_swe, routing5) if is5 else (a.routing, routing)
+        expect_data = rt_path[:-len(".routing.yaml")] + ".jsonl"
         if a.only and a.only not in name:
             continue
         ran += 1
         d = os.path.join(a.out, f"c{n:02d}")
-        steps, spec, rng = copy.deepcopy(base), identity_spec(), random.Random(1000 + n)
+        steps, spec, rng = copy.deepcopy(base5 if is5 else base), identity_spec(is5), random.Random(1000 + n)
         if rows_fn:
             rows_fn(steps, rng)
         if ident_fn:
@@ -427,9 +488,9 @@ def main() -> int:
             os.makedirs(os.path.join(d, "exp_002"))
             os.rename(os.path.join(d, "train_data_step3.jsonl"), os.path.join(d, "exp_002", "train_data_step3.jsonl"))
             dumps.append(os.path.join(d, "exp_002", "train_data_step[1-3].jsonl"))
-        used = rr_fn(dict(routing)) if rr_fn else dict(routing)
+        used = rr_fn(dict(rt)) if rr_fn else dict(rt)
         log, act = write_identity(d, spec, used, data or expect_data, config_line=used is not None, extra_lines=log_lines, logdir=logdir)
-        args = J.build_args(mode, a.routing, log, None if log_only else act, DRIVER_IP, dumps, log_only=log_only)
+        args = J.build_args(mode, rt_path, log, None if log_only else act, DRIVER_IP, dumps, log_only=log_only)
         if args_fn:
             args = args_fn(args)
         p = subprocess.run([sys.executable, "-I", os.path.join(HERE, "analyze_mopd_smoke.py")] + args, capture_output=True, text=True)
@@ -450,9 +511,13 @@ def main() -> int:
     usage = [("판정 명령에 --driver-ip 없음 (사용법 오류)", [judge, "--mode", "ms2", "--routing", a.routing, "x.jsonl"]),
              ("판정 명령에 덤프 없음 (--log-only 도 아님)", [judge, "--mode", "ms1", "--routing", a.routing, "--driver-ip", DRIVER_IP]),
              ("판정기에 모르는 인자 (사용법 오류)", [analyzer, "x.jsonl", "--routing", a.routing, "--real-slot", B.TEACHERS["general"], "--no-such-flag"]),
-             ("판정 명령의 routing 이 teacher 목록과 다름", [judge, "--mode", "ms1", "--routing", os.path.join(a.out, "bad.routing.yaml"), "--driver-ip", DRIVER_IP, "x.jsonl"])]
+             ("판정 명령의 routing 이 teacher 목록과 다름", [judge, "--mode", "ms1", "--routing", os.path.join(a.out, "bad.routing.yaml"), "--driver-ip", DRIVER_IP, "x.jsonl"]),
+             ("다섯 teacher routing 을 ms1 로 판정 (정의되지 않은 방식)", [judge, "--mode", "ms1", "--routing", a.routing_swe, "--driver-ip", DRIVER_IP, "x.jsonl"]),
+             ("다섯 teacher routing 에서 SWE teacher 에 다른 agent 도 배정 (routing 파일이 틀림)",
+              [judge, "--mode", "ms2", "--routing", os.path.join(a.out, "bad_swe.routing.yaml"), "--driver-ip", DRIVER_IP, "x.jsonl"])]
     os.makedirs(a.out, exist_ok=True)
     yaml.safe_dump({IF: "/no/such/teacher"}, open(os.path.join(a.out, "bad.routing.yaml"), "w"))
+    yaml.safe_dump(dict(routing5, **{NST: T5["swe"]}), open(os.path.join(a.out, "bad_swe.routing.yaml"), "w"))  # 경로 집합은 TEACHERS_SWE 그대로
     for name, cmd in usage:
         if a.only and a.only not in name:
             continue
@@ -461,7 +526,7 @@ def main() -> int:
         ok = p.returncode == 1 and "verdict:" not in p.stdout
         bad += not ok
         print(f"[{'OK' if ok else 'BAD'}] {name}: rc {p.returncode} (기대 1) · 판정 줄 {'없음' if 'verdict:' not in p.stdout else '있음'}" + ("" if ok else f" · stderr {p.stderr[-300:]!r}"))
-    print(f"selftest: {ran - bad}/{ran} 기대대로 (routing {a.routing}, agent {len(routing)})")
+    print(f"selftest: {ran - bad}/{ran} 기대대로 (routing {a.routing}, agent {len(routing)} · routing-swe {a.routing_swe}, agent {len(routing5)})")
     return 1 if bad else 0
 
 
