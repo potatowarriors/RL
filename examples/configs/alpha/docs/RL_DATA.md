@@ -550,3 +550,63 @@ Gym 은 고정 v0.6.0 (`3045a7933`). 프롬프트 토큰은 풀마다 무작위 
   완료 선언 정답 행은 "완료 선언 출력의 양의 advantage 몫 ÷ 출력 몫" (lift) 이 1.0 이하인 동안만 넣었다 — 2% 만 넣어도 1.27 이 된다 (11-18 의 조기 완료 선언과 같은 방향). 결과 lift: 완료 선언 0.951 · 반복류 0.951 (양의 advantage 몫 3.7%, 기준 5% 이하 · lift 1.0 이하 PASS). 앞선 블렌드는 완료 선언 행 15% · lift 2.5 였다.
   임계 0.9 (공개 설정) 에서는 명령 행이 630 개만 남는다. 800 행이라는 몫 (남는 그룹의 약 11% 어림) 은 공개된 값이 없어 정한 상한이다.
 - 스모크 블렌드 `teacher_mixed_smoke_v1` (368 행 · 검증 28 행) 과 기준선은 `tools/mixed_smoke.py build` 가 만든다 (`GATES.md` "MX1").
+
+## 9. MOPD2 설계 조사 (2026-12-14, CPU · 읽기 전용, `RL_PLAN.md` 결정 114)
+
+설계 보고의 근거다. 구성은 아직 결정 전이다 — 결정되면 `RL_PLAN.md` 결정 표에 올리고 이 절의 "초안" 을 확정값으로 바꾼다. 집계 스크립트 · 결과는 `$NRL_ROOT/p0_measure/mopd2_survey_20261214/`.
+
+### 9.1 제공 경로 — Ultra 공개 MOPD
+
+- 블렌드 한 파일 (85,980 행) 에 전 도메인을 넣고 agent 이름으로 teacher 를 고른다. 구성 · 라우팅은 `FRONTIER.md` "단계 설계 · teacher · 증류" 2026-12-14 행.
+- 2 회 반복한다. 새 teacher 는 MOPD1 뒤의 학생에서 갈라 학습하고 다음 MOPD 에 합친다 — alpha 의 결정 59 와 같은 구조다. 2 회차의 블렌드 · 몫 · step 수는 공개 안 됨.
+- 공개 블렌드에 terminal · workplace · search · tau 단일 스텝 행은 없다. SWE 는 단일 스텝 피벗 행 (15.3%) 으로만 들어간다.
+- teacher 가 없는 도메인은 학생 자신 (`_teachers.general`) 이 teacher 다 (19.8%) — 그 도메인의 행동을 시작점에 묶는 역할이다.
+
+### 9.2 teacher 현황
+
+| 도메인 | 체크포인트 | 시작점 | 근거 수치 | MOPD2 에서 |
+|---|---|---|---|---|
+| General (IF · 형식 · 안전 · GenRM) | `teacher_general/hf/hf_step_00640` | SFT 2862 | MOPD1 학생이 아직 아래 — IFEval −4.5 · IFBench loose −6.4 pt (구분됨), teacher−학생 차이가 step 120 까지 줄던 중 (−0.274 → −0.120) | teacher 후보 (1 차 것을 다시 씀) |
+| STEM | `teacher_stem/hf/hf_step_00735` | SFT 2862 | 학생이 teacher 를 넘음 (MMLU-Pro +2.63 · GPQA-D +5.68, 구분됨) | 학생 자신 (결정 59 (3) 의 현재 계획) |
+| Code·Math | `teacher_codemath_s2r/hf/hf_step_00228` | 282 계열 | 학생과 구분 안 됨 (LCB −1.55 ± 0.90, AIME 15.0 대 15.2) | 학생 자신 (같음) |
+| 도구 단일 스텝 | `teacher_tool/hf/hf_step_00400` | SFT 2862 | 에이전틱 미측정 | 학생 자신 (초안) |
+| calendar · 구조화 출력 v4 · IPI | `teacher_mixed/hf_s2/hf_step_00090` | MOPD1 학생 120 | 런 안 검증 (학습에 안 쓴 행): calendar 0.258 → 0.445 · 구조화 출력 v4 0.035 → 0.324 · IPI 0.938 → 0.992. terminal 상태에서 완료 조기 선언 · 반복 증가 (`GATES.md` "TP1") | teacher (결정 114) |
+| 실행형 도구 (workplace_assistant) | `teacher_workplace/hf/hf_step_00114` | MOPD1 학생 120 | 검증 545 과제 통과율 0.347 → 0.780 · τ³ airline + retail 짝 차 +3.5 pt (95% −0.15 ~ +7.3, 구분 안 됨 · 퇴행 없음), telecom 미측정 | teacher 후보 (채택 결정 없음) |
+| SWE (E2E) | `teacher_swe_e2e/ckpt_s8/step_50` · `step_52` (반출 전), 반출본 `hf_s8/hf_step_00005` ~ `00045` | `hf_s6/hf_step_00035` (MOPD1 학생 계열) | 학습 과제 해결률 에폭 1 → 4 27.7 → 29.9% (+2.2 ± 1.0 pt). **학습 밖 과제 · SWE-V 는 미측정.** S7 (48 과제 × 8) 에서 `s4` step 40 · `s6` step 35 · step 60 은 구분되지 않았다 (27.8 · 28.4 · 24.7%) | **미검증 — 평가 뒤 결정** |
+| terminal | 없음 | — | 단독 피벗 두 번 실패 · 혼합 teacher 도 같은 방향 | 전용 teacher 없음, 블렌드에 넣지 않는 것이 공개 블렌드와 같다 |
+| Search | 없음 | — | 검색 백엔드 결재 대기 (결정 105) | 없음 |
+
+### 9.3 쓸 수 있는 행
+
+| 풀 | 행 | 비고 |
+|---|---:|---|
+| calendar | 9,659 | `teacher_mixed_nopymath_v1` 의 몫. 검증 128 은 따로 |
+| 구조화 출력 v4 | 8,655 | 〃 |
+| IPI | 1,208 | 공개 블렌드 몫 848 + HF 전용 360 |
+| workplace_assistant | 1,255 (+ 검증 545) | 다중 턴 (모델 호출 평균 4.2 · 상한 6), 첫 턴 프롬프트 최대 5,372 토큰 |
+| SWE 피벗 단일 스텝 | 3,850 (프롬프트 32,768 토큰 이하 3,005) | `teacher_swe_pivot_v1`. teacher GPU 1 장의 시퀀스 상한 65,536 때문에 프롬프트 상한 32,768 을 쓴다 (MOPD1 과 같음) |
+| General (MOPD1 이 안 쓴 행) | 22,451 / 40,960 | IF 11,188 · 구조화 출력 v1 2,870 · GenRM 2,020 · jailbreak 1,355 · abstention 1,187 등 |
+| STEM (〃) | 32,860 / 52,500 | mcqa 17,023 · equivalence 6,716 · reasoning_gym 5,038 · ns_tools 3,359 · rdkit 724 |
+| 코드 (〃) | 14,589 / 23,843 | |
+| 수학 (〃) | 20,024 / 29,278 | |
+| 도구 단일 스텝 (〃) | 19,430 / 25,600 | 단일 스텝 10,727 · toolcall_schema 5,776 · swe_pivot 2,927 |
+
+"안 쓴 행" 은 `build_mopd1_blend.py` 의 과제 키로 `mopd1_v1` (학습 + 검증) 과 대조한 값이다 (teacher 검증셋 · 중복 제외 뒤, 벤치 대조 · 길이 상한 적용 전).
+
+### 9.4 초안 (결정 전) — 61,440 행 = 512 × 120 step
+
+| 슬롯 | agent | teacher | 몫 | 행 |
+|---|---|---|---:|---:|
+| General | IF · 구조화 출력 v1 · v3 · citation · freeform · GenRM 2 종 · multichallenge · inverse_if · abstention · jailbreak 계열 · over_refusal | General 640 | 30% | 18,432 |
+| 혼합 | `calendar_simple_agent` | 혼합 s2 step 90 | 10% | 6,144 |
+| 혼합 | `structured_outputs_v4_simple_agent` | 〃 | 13% | 7,987 |
+| 혼합 | `indirect_prompt_injection_simple_agent` | 〃 | 2% | 1,208 (전부) |
+| workplace | workplace_assistant agent | workplace step 114 | 2% | 1,255 (전부) |
+| 묶기 (STEM) | mcqa · equivalence · reasoning_gym · ns_tools · rdkit | 학생 자신 (MOPD1 120) | 15% | 9,216 |
+| 묶기 (코드) | code_gen | 〃 | 10% | 6,144 |
+| 묶기 (수학) | math_with_judge | 〃 | 10% | 6,144 |
+| 묶기 (도구) | 단일 스텝 · toolcall_schema · swe_pivot | 〃 | 8% | 4,910 |
+
+- 고유 teacher 넷 (General 640 · 혼합 90 · workplace 114 · 학생 자신) 이면 MOPD1 에서 검증한 GPU 배치 (학습 8 · 생성 4 · teacher 4 × 1 장) 를 그대로 쓴다. SWE teacher 를 더하면 다섯이 되어 생성 3 장 · teacher 5 장으로 바뀐다 (미검증 배치).
+- 1 차 도메인 행은 MOPD1 이 안 쓴 행에서 뽑는다. terminal 행은 넣지 않는다.
+- 학습 설정은 MOPD1 (`mopd1_alpha.yaml`, 결정 55 ~ 58) 그대로가 기본안이다 — 512 × 1 · 120 step · lr 3e-6 · 시퀀스 평균 손실 · icepop [0.5, 2] · 이점 clip ±5 · 시퀀스 65,536 · 생성 32,768. MOPD1 실적은 14.6 시간 (step 평균 6.8 분) 이다.
