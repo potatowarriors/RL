@@ -12,6 +12,8 @@
 #            OH_LOG=1 — OpenHands 디버그 로그를 켠다 (진단용, 기본은 Gym 과 같이 CRITICAL)
 #            EVAL_NODE (기본 main1) — 이 실행기를 띄우는 노드. main1 이 아니면 (예: sub1) `RAY_HEAD=local` 이어야 한다: fleet (그 노드의 GPU 8 장) ·
 #                    Gym 서버 · 컨테이너가 전부 그 노드에만 뜬다 (2026-12-01, main1 GPU 를 쓰지 않는 평가). 로그의 "main1" 칸은 그때 이 노드의 값이다
+#            GPU_SCOPE (기본 cluster) — `node` 면 GPU 점유를 이 노드에서만 본다: 다른 노드가 벤치로 GPU 를 쓰는 동안 이 노드에서만 도는 측정용 (2026-12-16).
+#                    `RAY_HEAD=local` 과만 쓴다 (컨테이너가 다른 노드에 뜨지 않는다). 다른 NeMo-RL 런 액터 점검은 그대로 클러스터 전체를 본다
 #            DRY=1 — GPU 없이 기동 경로만 돌린다: fleet 를 띄우지 않고 모델 주소를 죽은 포트로 둔다. Gym 서버 주소 · 두 노드의 컨테이너 기동 ·
 #                    클라이언트 접속 · 컨테이너 정리를 CPU 로 확인하는 용도다 (롤아웃은 모델 호출에서 실패한다). 승인 없이 돌릴 수 있다.
 # 결과: $NRL_ROOT/p0_measure/swe/<tag>/{rollouts.jsonl,rollouts_failures.jsonl,node_samples.tsv,run.log}. GPU 를 잡는다 — 승인 뒤에만 띄운다.
@@ -20,7 +22,8 @@ set -u
 TAG=$1; CK=$(readlink -f "$2"); INPUT=$(readlink -f "$3"); CONC=${4:-128}; REPEATS=${5:-1}
 TURNS=${TURNS:-200}; AGENT_TIMEOUT=${AGENT_TIMEOUT:-1800}; MEM_MB=${MEM_MB:-32768}; MAXLEN=${MAXLEN:-131072}; MEM_STOP_GIB=${MEM_STOP_GIB:-1400}; DRY=${DRY:-0}; OH_LOG=${OH_LOG:-0}
 NRL=${NRL_ROOT:-/home/work/vidsearch/tools/nemo_rl}; P=$NRL/p0_measure; D=$P/swe/$TAG; GYM=${GYM:-/home/work/vidsearch/tools/Gym}; SIF=$NRL/sif/swe
-STUB_URL=${STUB_URL:-}; RAY_HEAD=${RAY_HEAD:-main1:6379}; EVAL_NODE=${EVAL_NODE:-main1}
+STUB_URL=${STUB_URL:-}; RAY_HEAD=${RAY_HEAD:-main1:6379}; EVAL_NODE=${EVAL_NODE:-main1}; GPU_SCOPE=${GPU_SCOPE:-cluster}
+case "$GPU_SCOPE" in cluster) ;; node) [ "$RAY_HEAD" = local ] || { echo "GPU_SCOPE=node 는 RAY_HEAD=local 과만 쓴다 (클러스터에 붙으면 컨테이너가 다른 노드에도 뜬다)"; exit 1; } ;; *) echo "GPU_SCOPE 는 cluster 또는 node"; exit 1 ;; esac
 REPO=$(cd "$(dirname "$0")/../../../.." && pwd); HERE=$REPO/examples/configs/alpha/runs
 PAI=/home/work/vidsearch/repos/project_s/Pai-Megatron-Patch/examples/alpha
 MODEL_CFG=${MODEL_CFG:-$HERE/alpha_vllm_model_swe_8k.yaml}
@@ -128,8 +131,9 @@ done
 ra=$(ray_py "$HERE/gpu_check.py" | awk '/NRL_RUN_ACTORS/{print $2}')
 [ "$ra" = "0" ] || { log "ABORT: NRL_RUN_ACTORS=${ra:-?} — 다른 NeMo-RL 런이 살아 있다"; exit 1; }
 busy=$(ray_py "$HERE/gpu_check.py" | awk '/BUSY_GPUS/{print $2}')
-[ "$busy" = "0" ] || { log "ABORT: BUSY_GPUS=${busy:-?}"; exit 1; }
-if [ "$EVAL_NODE" != main1 ] && [ "$DRY" != 1 ] && [ -z "$STUB_URL" ]; then   # 클러스터 점검은 Ray 노드 목록으로 본다 — 이 노드가 빠져 있어도 fleet 가 뜰 GPU 를 직접 확인한다
+if [ "$GPU_SCOPE" = node ]; then log "GPU_SCOPE=node — 클러스터 전체의 GPU 점유 (BUSY_GPUS=${busy:-?}) 는 적기만 하고, 이 노드 ($EVAL_NODE) 의 GPU 를 직접 본다"
+else [ "$busy" = "0" ] || { log "ABORT: BUSY_GPUS=${busy:-?}"; exit 1; }; fi
+if { [ "$EVAL_NODE" != main1 ] || [ "$GPU_SCOPE" = node ]; } && [ "$DRY" != 1 ] && [ -z "$STUB_URL" ]; then   # 클러스터 점검은 Ray 노드 목록으로 본다 — 이 노드가 빠져 있어도 fleet 가 뜰 GPU 를 직접 확인한다
   lbusy=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 >= 1024' | wc -l); ngpu=$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l)
   [ "$lbusy" = 0 ] && [ "$ngpu" = 8 ] || { log "ABORT: 이 노드 ($EVAL_NODE) 의 GPU 가 비어 있지 않다 (1 GiB 이상 $lbusy 장 · 전체 $ngpu 장)"; exit 1; }
 fi
