@@ -67,11 +67,13 @@ CPU · 읽기 전용. 게이트 정의는 docs/GATES.md "SV1".
 ⑪ 정답 패치 검증 (--golden) · 음성 대조 (--noop): 검증 행이 정답 패치 모드가 아님 · 전 과제를 덮지 않음 · 채점이 끝나지 않은 과제가 1% 초과 (그 안이면 목록으로 내고 보조 값에서 뺀다) ·
    음성 대조 행에 표지 패치가 없음 (정답 패치 실행을 잘못 준 경우) · 아무것도 고치지 않았는데 통과한 과제가 1% 초과. 정답 패치가 실패한 과제와 음성 대조에서 통과한 과제는 목록으로 내고
    머리 숫자에서 빼지 않는다 (표준 분모 유지). 그 과제를 뺀 값은 보조로 낸다.
-⑫ 측정 안정성 (--aa · --bb): 같은 체크포인트 두 실행의 차이의 95% 구간이 0 을 뺌 · 두 실행의 건강 지표 비율이 다름 (⑮ 의 여덟 지표에 편집했는데 빈 패치 · 표지 없는 빈 패치 ·
-   의심 행 합계를 더한 열하나, 지표마다 Fisher p < 0.002). 한 실행에만 난 표지 없는 고장 (패치가 조용히 빈다) 은 여기서 걸린다 — 같은 모델이면 빈 패치 비율이 같아야 한다.
+⑫ 측정 안정성 (--aa · --bb): 같은 체크포인트 두 실행의 차이의 99.5% 구간 (`CAP_Q` — 검토 5 차 N2: 95% 구간이면 건강한 묶음의 10 ~ 14% 가 여기서 걸린다. 한 실행에만 난 고장의 주 검출은
+   아래 지표 검정이고 이 구간은 지표를 남기지 않는 고장의 뒷받침이다) 이 0 을 뺌 · 두 실행의 건강 지표 비율이 다름 (⑮ 의 열 지표에 편집했는데 빈 패치 · 표지 없는 빈 패치 ·
+   의심 행 합계를 더한 열셋, 지표마다 Fisher p < 0.002). 한 실행에만 난 표지 없는 고장 (패치가 조용히 빈다) 은 여기서 걸린다 — 같은 모델이면 빈 패치 비율이 같아야 한다.
 ⑬ 채점 미완료: 패치를 냈는데 채점이 끝나지 않은 행이 1% 초과 (과거 측정 다섯 번은 0 ~ 0.5%)
 ⑭ 실행 건강: 결과가 돌아온 도구 호출이 하나도 없는 행이 1% 초과 (과거 0 ~ 0.2%) · 채점 보고서에서 패치 적용이 실패한 행이 채점된 행의 0.5% 초과 (과거 실행의 0/1,599 는 측정값이 아니다 — 그 실행들의 SWE-rebench 처리기는 `git apply … || true` 뒤
-   `patch_successfully_applied: True` 를 고정으로 쓴다. Verified 의 값은 미측정이다 — 검토 4 차 H6) · 편집했는데 빈 패치가 5% 초과.
+   `patch_successfully_applied: True` 를 고정으로 쓴다. Verified 의 값은 미측정이다 — 검토 4 차 H6) · 편집했는데 빈 패치가 5% 초과
+   (편집에 성공했고 마지막 편집 뒤에 되돌림이 없는데 패치가 빈 행 — 검토 5 차 N1 로 "어디서든 한 번 되돌렸으면 뺀다" 를 "마지막 편집 뒤의 되돌림만 뺀다" 로 좁혔다).
    아래 넷은 고정 비율이 아니라 행 수의 상한으로 본다 (검토 4 차 H4): 참 비율이 과거 건강한 실행의 최댓값 `P0` 일 때 그 수를 넘을 확률이 0.5% 이하인 가장 작은 수 (`binom_cap`).
    `agent_error_kind` 가 other 인 행 (P0 3.2%) · OpenHands 가 건너뛰었거나 궤적 출력이 없는 행 (H1 — `trajectories/<과제>/output.jsonl` 의 `test_result.skipped`, 오류 표지 없이 빈 패치로 남는다. P0 1.8%) ·
    에이전트의 마지막 git 관찰 (`git status` · `git diff`) 에는 고친 것이 보였고 그 뒤에 작업 트리를 바꿀 사건이 없는데 패치가 빈 행 (H2 — 패치 추출이 조용히 빈 경우의 증인. P0 0.54%) ·
@@ -79,21 +81,25 @@ CPU · 읽기 전용. 게이트 정의는 docs/GATES.md "SV1".
    (증인 행이 90% 확률로 상한을 넘는 손실 행 수) 를 적고, 증인이 하나도 없는 실행은 "SV1 판정 아님" 꼬리가 붙는다. 표지 없는 빈 패치의 수가 과거 범위 (P0 18.1%) 밖이어도 꼬리가 붙는다.
 ⑱ OpenHands 가 뽑은 패치 (`git_patch`) 와 Gym 행의 패치 (`model_patch`) 가 다른 행이 하나라도 있음 — 과거 건강한 실행 넷에서 대조가 된 1,796 행 (궤적 출력에 `git_patch` 가 있는 행) 과 가짜 모델 대조 16 행에서 0 건. Gym 쪽에서 패치가 사라지는 고장은 여기서 걸린다.
 ⑮ 실행 간 비율 차이: 무효 · 채점 미완료 · 도구 호출 없음 · other · 시간 초과 · 인프라 오류 문구 · 패치 적용 실패 · 표지 있는 의심 행 합계의 비율이 B 와 A 사이에서 다름
-   (지표마다 Fisher 정확 검정 p < 0.002, 여덟을 합쳐 0.016 이하). 한쪽 모델의 실행에만 난 고장은 절대 임계 아래여도 여기서 걸리고, 종류마다는 임계 아래인 고장의 합계도 걸린다 (검토 3 차 R2).
-   건너뜀 · git 증인 빈 패치도 이 검정에 든다. 빈 패치 계열 (표지 없는 빈 패치 · 편집했는데 빈 패치 · 의심 행 합계) 은 모델이 다르면 행동의 차이일 수 있어 적기만 하고,
-   그 수의 차이는 ⑯ 의 최악 가정으로 본다. 한도에 걸린 행 (턴 · 문맥) 의 비율도 적기만 한다.
+   (지표마다 Fisher 정확 검정 p < 0.002 — 아래의 건너뜀 · git 증인 빈 패치까지 열을 합쳐 0.020 이하). 한쪽 모델의 실행에만 난 고장은 절대 임계 아래여도 여기서 걸리고, 종류마다는 임계 아래인 고장의 합계도 걸린다 (검토 3 차 R2).
+   건너뜀 · git 증인 빈 패치도 이 검정에 든다. 빈 패치 계열 (표지 없는 빈 패치 · 편집했는데 빈 패치 · 의심 행 합계) 은 모델이 다르면 행동의 차이일 수 있어 적기만 한다 —
+   표지 없는 빈 패치의 수 차이는 ⑯ ⓔ 의 최악 가정이, 편집했는데 빈 패치 행은 ⑯ ⓐ ~ ⓓ 가 행마다 본다 (검토 5 차 N1). 한도에 걸린 행 (턴 · 문맥) 의 비율도 적기만 한다.
 ⑰ 실행의 식별자: 한 실행 안에서 `agent_run_id` · `persistent_dir` 가 겹치거나 없음 · 실행끼리 (에이전트 · 대조 · 재채점) 겹침 — 한 실행의 산출물을 다른 실행이 읽었거나 덮어썼다.
 
 판정을 "보류" 로 내리는 조건 (판정 불가가 아니라 판정이다 — 종료 코드 4)
 ⑯ 민감도 비교: 판정의 종류 (B 가 높다 · B 가 낮다 · 구분 안 됨) 가 아래 다섯 비교에서 모두 주 비교와 같아야 한다 (검토 4 차 H2 — 거짓 "구분됨" 만이 아니라 가려진 차이도 본다).
    하나라도 다르면 "보류" 로 내고 달라진 비교의 값을 적는다. 차이가 있다고도 없다고도 쓰지 않는다.
-   ⓐ ⓑ 표지 있는 의심 행 (`marked` — 무효 · other · 메모리 · 시간 초과 · 도구 호출 없음 · 인프라 문구 · 적용 실패 · 건너뜀 · 궤적 없음 · git 증인 빈 패치 · 재채점이 뒤집은 행) 을 그 과제의
+   ⓐ ⓑ 표지 있는 의심 행 (`marked` — 무효 · other · 메모리 · 시간 초과 · 도구 호출 없음 · 인프라 문구 · 적용 실패 · 건너뜀 · 궤적 없음 · git 증인 빈 패치 · 재채점이 뒤집은 행) 과
+      편집했는데 빈 패치 행 (`lost_edit` — 검토 5 차 N1: ⓔ 는 수의 차이만 보아, 한쪽의 조용한 손실이 상대편의 행동 빈 패치와 같은 수면 상쇄된다) 을 그 과제의
       상대편 해결률로 바꾼 값 — B 쪽을 바꾼 것과 A 쪽을 바꾼 것. ⓒ ⓓ 같은 행을 빼고 남은 행으로 낸 과제별 해결률 — B 쪽, A 쪽 (남는 행이 없는 과제는 짝에서 빠진다).
    ⓔ 표지 없는 빈 패치 (`empty_clean`) 의 비율이 더 높은 쪽의 초과분이 전부 "풀었을 행의 패치가 조용히 빈 것" 이라는 최악의 가정 — 주 비교의 구간을 그 비율 차이만큼 옮긴다.
       빈 패치는 대부분 모델의 행동이라 행마다 바꿔 넣으면 바꾼 쪽이 늘 올라간다 (참고 값으로만 낸다). 그래서 수의 차이만 쓴다 — 두 모델에 같은 비율로 난 것은 차이를 만들지 않는다.
-   모델의 행동으로 생긴 의심 행 · 빈 패치가 실제 차이의 일부일 때도 보류가 된다 — 보수적인 쪽으로 틀린다. 보류의 이유가 ⓔ 뿐이면 판정 줄에 그렇게 적는다.
-   보류가 나오면 그 모델의 두 실행을 같은 조건으로 다시 재는 것은 사용자의 결정이고, 다시 잰 실행이 앞 실행을 대신한다 (둘 중 고르지 않는다 — GATES "SV1" 에 미리 적음).
-   남는 한계: 두 모델에 같은 수로 난 조용한 패치 손실 · 증인도 수의 차이도 남기지 않는 손실 (실행당 검출 한계 아래) 은 이 도구가 못 본다.
+   모델의 행동으로 생긴 의심 행 · 빈 패치가 실제 차이의 일부일 때도 보류가 된다. 보류의 이유가 ⓔ 뿐이면 판정 줄에 그렇게 적는다.
+   늘 보수적인 것은 아니다 (검토 5 차 N1): ⓔ 는 빈 패치 수의 순 차이만 보므로 한쪽의 조용한 손실이 상대편의 행동 빈 패치와 같은 수면 0 이 된다. 그 손실 행에 편집 흔적이 남으면
+   ⓐ ~ ⓓ 가 행마다 본다 (과거 건강한 실행 넷에서 풀어낸 행의 대부분 — 비율은 GATES "SV1"). 편집 흔적도 git 증인도 남기지 않고 상쇄된 손실은 이 도구가 못 본다.
+   다시 재기 (검토 5 차 N3 — GATES "SV1" 에 미리 적음): 보류나 ⑫ 로 판정을 못 받았을 때 다시 재는 것은 사용자의 결정이고, 다시 잴 때는 네 실행 (A 두 번 · B 두 번) 을 전부
+   같은 조건으로 한 번만 다시 잰다. 새 묶음의 결과가 최종이다 — 앞 묶음과 섞거나 둘 중 고르지 않고, 두 번째 재측정은 없다 (그래도 판정이 안 나오면 값과 한계만 보고한다).
+   남는 한계: 두 모델에 같은 수로 난 조용한 패치 손실 가운데 편집 흔적이 없는 것 · 증인도 수의 차이도 남기지 않는 손실 (실행당 검출 한계 아래) 은 이 도구가 못 본다.
 스모크 (smoke) 는 ① ~ ⑥ · ⑧ · ⑩ · ⑬ · ⑭ · ⑰ 에 더해: 무효 행 0 · 모든 행에 결과가 돌아온 도구 호출 1 개 이상 · 패치를 낸 행이 1 개 이상이고 그 행이 전부 채점됨 ·
 채점 보고서에서 패치가 적용된 행이 1 개 이상이고 적용이 실패한 행 0 · `/testbed` 를 고치고 패치가 빈 행 0 · 편집했는데 빈 패치가 1 개 이하 · 끝의 잔재 (컨테이너 · Gym 서버) 0.
 스모크의 해결 수는 적기만 한다 (0 이어도 통과).
@@ -135,7 +141,7 @@ LIM = {"invalid": 0.02, "ungraded": 0.01, "zero_exec": 0.01, "other": 0.03, "tim
 CAP_Q = 0.005
 P0 = {"other": 0.032, "skip": 0.018, "seen_lost": 0.0054, "edit_miss": 0.012, "empty_clean": 0.181}
 REGRADE_FLIP_MIN = 2    # ⑩ 재채점이 원래 채점과 달라도 되는 행 수의 바닥 — 실행마다 max(2, 올림(0.5% × 패치가 있는 행)). 같은 패치를 두 번 채점한 실측은 0/761 (95% 상한 0.39%)
-P_DIFF = 0.002          # ⑮ ⑫ 지표 하나의 Fisher 정확 검정 유의수준 (⑮ 지표 여덟 → 합쳐 0.016 이하 · ⑫ 는 열하나 → 실행 쌍마다 0.022 이하)
+P_DIFF = 0.002          # ⑮ ⑫ 지표 하나의 Fisher 정확 검정 유의수준 (⑮ 지표 열 → 합쳐 0.020 이하 · ⑫ 는 열셋 → 실행 쌍마다 0.026 이하)
 # 도구 출력에 든 인프라 오류 문구 (디스크 · 파일 시스템 · 파일 핸들). 과거 측정 다섯 번에서 이 문구가 든 행은 0.2 ~ 1.4% (대부분 모델이 돌린 시험의 `Too many open files`)
 # 검토 3 차 R1 로 런타임 오류 문구 (에이전트 런타임이 명령 결과를 돌려주지 못함 · 프로세스를 못 띄움) 를 더하고 출력의 꼬리 6,000 자도 본다. 바닥은 GATES "SV1" 의 임계 출처 줄.
 INFRA_PAT = re.compile(r"No space left on device|Read-only file system|Input/output error|Transport endpoint is not connected|Stale file handle|Cannot allocate memory|Too many open files|Disk quota exceeded"
@@ -206,10 +212,11 @@ def fisher_p(a, n1, b, n2):
     return min(1.0, sum(p for p in (pm(x) for x in range(max(0, K - n2), min(K, n1) + 1)) if p <= p0 * (1 + 1e-9)))
 
 
-def boot(d):
+def boot(d, alpha=0.05):
+    """짝 차이의 평균과 부트스트랩 구간 (과제 단위 · 10,000 번 · 시드 고정). alpha = 0.05 → 95% 구간 (주 비교 · ⑯), CAP_Q → 99.5% 구간 (⑫)."""
     rng = random.Random(0); m = sum(d) / len(d)
-    bs = sorted(sum(rng.choice(d) for _ in d) / len(d) for _ in range(10000))
-    return m, bs[250], bs[9749]
+    bs = sorted(sum(rng.choice(d) for _ in d) / len(d) for _ in range(10000)); k = int(round(10000 * alpha / 2))
+    return m, bs[k], bs[9999 - k]
 
 
 def read_tasks(path):
@@ -281,8 +288,8 @@ def git_witness(out):
     return state
 
 
-def marked(x):
-    """표지 있는 의심 행 — 풀지 못한 행 가운데 고장 때문일 수 있는 것 (무효 · other · 메모리 초과 · 시간 초과 · 도구 호출 없음 · 도구 출력의 인프라 오류 문구 ·
+def marked_core(x):
+    """표지 있는 의심 행 (⑮ ⑫ 의 건강 지표 "표지 있는 의심 행 합계" 가 세는 것) — 풀지 못한 행 가운데 고장 때문일 수 있는 것 (무효 · other · 메모리 초과 · 시간 초과 · 도구 호출 없음 · 도구 출력의 인프라 오류 문구 ·
     채점 보고서의 패치 적용 실패), 그리고 재채점이 원래 채점과 달랐던 행 (풀었든 아니든 — 어느 쪽이 맞는지 모른다).
     모델의 행동일 수도 있다 (긴 명령 · 메모리를 잡는 명령). 풀어낸 행은 채점이 확인한 것이라 의심 행이 아니다 (재채점이 뒤집은 행만 예외)."""
     if x.get("unstable"):
@@ -291,10 +298,17 @@ def marked(x):
                              or x.get("applied") is False or x.get("skipped") or x.get("notraj") or x.get("seen_lost"))
 
 
+def marked(x):
+    """민감도 비교 ⑯ ⓐ ~ ⓓ 가 바꾸거나 빼는 행 = 표지 있는 의심 행 + 편집했는데 빈 패치 행 (`lost_edit` — 검토 5 차 N1).
+    편집에 성공했고 마지막 편집 뒤에 되돌리지 않았는데 패치가 빈 행은 "풀었을 행의 패치가 조용히 빈 것" 의 흔적일 수 있다. ⓔ 는 빈 패치의 수 차이만 보므로
+    상대편 모델의 행동 빈 패치와 수가 같으면 상쇄된다 — 그래서 이 행들은 행마다 상대편 해결률로 바꿔 본다. 건강 지표의 합계 (⑮ ⑫) 에는 넣지 않는다 (모델마다 다른 행동일 수 있다)."""
+    return marked_core(x) or bool(x.get("lost_edit"))
+
+
 def suspect(x):
     """인프라 의심 행 = 표지 있는 의심 행 + 빈 패치 행 (도구를 쓰고 오류 종류 · 시간 초과 없이 끝났는데 패치가 없다 · 편집에 성공하고 되돌리지 않았는데 패치가 없다 — 검토 3 차 R1).
     빈 패치는 대부분 모델의 행동이다 (과거 측정 5.0 ~ 11.3%) — 패치 추출이 조용히 빈 경우와 행만 보고는 가르지 못하므로 민감도 비교 ⑯ 에서 상대편 값으로 둔다."""
-    return marked(x) or x["empty_clean"] or x["lost_edit"]
+    return marked(x) or x["empty_clean"]   # lost_edit 는 empty_clean 의 부분집합이고 marked 에 들어 있다
 
 
 def conditions(root, tag, agent_ref):
@@ -427,20 +441,24 @@ def load_tag(root, tag, tasks, expect, problems, mode="agent", extra_ok=False):
         texts = [str(o.get("output")) for o in out if o.get("type") == "function_call_output"]
         infra = any(INFRA_PAT.search(t[:6000]) or (len(t) > 6000 and INFRA_PAT.search(t[-6000:])) for t in texts)
         outs = {o.get("call_id"): str(o.get("output")) for o in out if o.get("type") == "function_call_output"}; fcs = [o for o in out if o.get("type") == "function_call"]
-        ed = und = tb = 0; created = []; cmds = []
+        ed = und = tb = 0; created = []; cmds = []; ev = []   # ev — 편집 ("e" · ("c", 만든 파일)) 과 되돌림 ("u") 을 일어난 순서로 (검토 5 차 N1 — 마지막 편집 뒤의 되돌림만 "되돌렸다" 로 본다)
         for o in fcs:   # 편집 흔적 — 결과가 돌아온 호출만 센다
             if o.get("call_id") not in outs: continue
             try: fa = json.loads(o.get("arguments") or "{}")
             except (TypeError, ValueError): fa = {}
             fa = fa if isinstance(fa, dict) else {}; nm = o.get("name"); cmd = str(fa.get("command", "")); path = str(fa.get("path", "")); obs = outs[o.get("call_id")][:400]
             if nm in EDIT_TOOLS:
-                if cmd in ("str_replace", "insert") and OK_EDIT.search(obs): ed += 1; tb += path.startswith("/testbed")
-                elif cmd == "create" and OK_CREATE.search(obs): created.append(path); tb += path.startswith("/testbed")
-                und += cmd == "undo_edit"
+                if cmd in ("str_replace", "insert") and OK_EDIT.search(obs): ed += 1; ev.append("e"); tb += path.startswith("/testbed")
+                elif cmd == "create" and OK_CREATE.search(obs): created.append(path); ev.append(("c", path)); tb += path.startswith("/testbed")
+                if cmd == "undo_edit": und += 1; ev.append("u")
             elif nm in BASH_TOOLS:
-                cmds.append(cmd); und += bool(UNDO.search(cmd))
-                if BASH_EDIT.search(cmd): ed += 1; tb += "/testbed" in cmd
-        ed += sum(1 for c in created if not any(re.search(r"\brm\b", k) and os.path.basename(c) in k for k in cmds))   # 만들고 지운 파일 (재현 스크립트) 은 편집이 아니다
+                cmds.append(cmd); mu = [m.start() for m in UNDO.finditer(cmd)]; me = [m.start() for m in BASH_EDIT.finditer(cmd)]; und += bool(mu)
+                if me: ed += 1; tb += "/testbed" in cmd
+                ev += ["u", "e"] if mu and me and max(mu) < max(me) else ["e"] * bool(me) + ["u"] * bool(mu)   # 한 명령 안에서는 마지막 되돌림과 마지막 편집의 자리로 순서를 정한다
+        gone = lambda c: any(re.search(r"\brm\b", k) and os.path.basename(c) in k for k in cmds)
+        ed += sum(1 for c in created if not gone(c))   # 만들고 지운 파일 (재현 스크립트) 은 편집이 아니다
+        last_e = max((i for i, e in enumerate(ev) if e == "e" or (isinstance(e, tuple) and not gone(e[1]))), default=-1)
+        und_after = "u" in ev[last_e + 1:]   # 마지막 편집 뒤에 되돌림이 있었는가. 앞에서 되돌리고 다시 고친 행은 "되돌리지 않았다" (과거 건강한 실행 넷의 CodeAct 행: 풀어낸 행의 76 ~ 84% → 88 ~ 93% · 패치 행 전체의 49 ~ 71% → 65 ~ 86% 가 조용히 비면 이 표지로 보인다)
         ncall = sum(o.get("type") == "function_call" for o in out); tcmd = r.get("total_command_exec_time")
         ic = r.get("instance_config") or {}; T["refs"].add((r.get("agent_ref") or {}).get("name"))
         patch = bool(r.get("patch_exists")); fe = r.get("final_eval_time"); sp = r.get("final_eval_apptainer_spinup_time")
@@ -474,8 +492,8 @@ def load_tag(root, tag, tasks, expect, problems, mode="agent", extra_ok=False):
         plain = ran and kind not in ("other", "oom") and not skipped and not notraj and not seen_lost         # 표지 없는 빈 패치 — 한도 (턴 · 문맥) 에 걸린 행도 포함한다
         T["rows"].append(dict(tag=tag, iid=iid, model=model_out > 0, graded=graded, valid=(model_out > 0 or mode != "agent") and graded != "ungraded", res=res and graded == "ok", raw_res=res,
                               timeout=to, oom=oomk, eoom=eoom, etimeout=eto, kind=kind, patch=patch, has_patch_text=bool(mp.strip()),
-                              fin=bool(fcs) and fcs[-1].get("name") == "finish", edits=ed, undo=und, tb=agent and tb > 0, applied=None, unstable=False,
-                              empty_clean=plain, empty_none=plain and kind == "None", lost_edit=plain and ed > 0 and und == 0, skipped=skipped, notraj=notraj, seen_lost=seen_lost, wit=wit, codeact=ic.get("resolved_agent_cls") == "CodeActAgent",
+                              fin=bool(fcs) and fcs[-1].get("name") == "finish", edits=ed, undo=und, undo_after=und_after, tb=agent and tb > 0, applied=None, unstable=False,
+                              empty_clean=plain, empty_none=plain and kind == "None", lost_edit=plain and ed > 0 and not und_after, skipped=skipped, notraj=notraj, seen_lost=seen_lost, wit=wit, codeact=ic.get("resolved_agent_cls") == "CodeActAgent",
                               executed=executed, calls=sum(o.get("type") == "reasoning" for o in out), run=float(r.get("openhands_run_time") or 0), peak=float(r.get("agent_peak_rss_mb") or 0),
                               pdir=ic.get("persistent_dir"), run_id=ic.get("agent_run_id"), idx=r.get("_ng_task_index"), golden=bool(ic.get("verify_golden_patch")), infra=bool(infra), patch_text=mp,
                               t_create=r.get("create_runtime_time"), t_connect=r.get("connect_to_runtime_time"), t_init=r.get("initialize_runtime_time"), t_gspin=r.get("generation_apptainer_spinup_time"),
@@ -635,7 +653,7 @@ def health(tag, rows, exp, problems, scripted=False, small=False):
     h = dict(exp=exp, nvalid=len(V), invalid=max(0, exp - len(rows)) + sum(not x["valid"] for x in rows), ungraded=sum(x["graded"] == "ungraded" for x in rows),
              zero_exec=sum(x["model"] and x["executed"] == 0 for x in rows), other=sum(x["kind"] == "other" for x in rows), timeout=sum(x["timeout"] for x in V),
              nomodel=sum(not x["model"] for x in rows), missing=max(0, exp - len(rows)), infra=sum(x["infra"] for x in rows), suspect=max(0, exp - len(rows)) + sum(suspect(x) for x in rows),
-             marked=max(0, exp - len(rows)) + sum(marked(x) for x in rows), ngraded=sum(x["graded"] == "ok" for x in rows), apply_fail=sum(x.get("applied") is False for x in rows),
+             marked=max(0, exp - len(rows)) + sum(marked_core(x) for x in rows), ngraded=sum(x["graded"] == "ok" for x in rows), apply_fail=sum(x.get("applied") is False for x in rows),
              lost_edit=sum(x["lost_edit"] for x in rows), empty_clean=sum(x["empty_clean"] for x in rows), unstable=sum(bool(x.get("unstable")) for x in rows), tb=sum(x["tb"] for x in rows),
              empty_fin=sum(x["empty_clean"] and x["fin"] for x in rows), skip=sum(bool(x.get("skipped") or x.get("notraj")) for x in rows), skipped=sum(bool(x.get("skipped")) for x in rows),
              seen_lost=sum(bool(x.get("seen_lost")) for x in rows), empty_none=sum(bool(x.get("empty_none")) for x in rows), npatch=sum(x["patch"] for x in rows),
@@ -688,7 +706,7 @@ def diff_checks(ha, hb, la, lb, num, problems, same=False):
     if not same:
         for key, name, den in HEALTH_SAME[len(HEALTH):]:
             p = fisher_p(ha[key], ha[den], hb[key], hb[den])
-            print(f"  모델 간 비교 (다르면 보류): {la} 와 {lb} 의 {name} {ha[key]}/{ha[den]} 대 {hb[key]}/{hb[den]} · Fisher p = {p:.4f}")
+            print(f"  모델 간 비교 (참고 — 판정에 쓰지 않는다): {la} 와 {lb} 의 {name} {ha[key]}/{ha[den]} 대 {hb[key]}/{hb[den]} · Fisher p = {p:.4f}")
             if p < P_DIFF: holds.append(f"{la} 와 {lb} 의 {name} 비율이 다르다 ({ha[key]}/{ha[den]} 대 {hb[key]}/{hb[den]}, Fisher p = {p:.5f} < {P_DIFF}) — 모델의 행동 차이인지 패치가 조용히 빈 고장인지 행만 보고는 가르지 못한다")
     return holds
 
@@ -795,15 +813,15 @@ def load_ctrl(ctx, spec, tasks, mode, extra_ok=False):
     return by, set(odd) | set(ung)
 
 
-def paired(sa, sb, tasks, label):
+def paired(sa, sb, tasks, label, alpha=0.05):
     common = [t for t in tasks if sa["per"][t][1] > 0 and sb["per"][t][1] > 0]
     fa = lambda t: sa["per"][t][0] / sa["per"][t][1]; fb = lambda t: sb["per"][t][0] / sb["per"][t][1]
     if not common:   # 짝이 하나도 없으면 차이를 낼 수 없다 — 부르는 쪽이 판정 불가로 처리한다
         print(f"{label}: 짝 과제 0/{len(tasks)} — 차이를 낼 수 없다"); return None
-    d = [fb(t) - fa(t) for t in common]; m, lo, hi = boot(d)
+    d = [fb(t) - fa(t) for t in common]; m, lo, hi = boot(d, alpha)
     up = sum(x > 0 for x in d); dn = sum(x < 0 for x in d)
     extra = f" · McNemar p = {mcnemar_p(dn, up):.3f}" if all(sa["per"][t][1] == 1 and sb["per"][t][1] == 1 for t in common) else ""
-    print(f"{label}: {m:+.2%} (95% {lo:+.2%} ~ {hi:+.2%}) · 짝 과제 {len(common)}/{len(tasks)} · 더 푼 과제 {up} · 덜 푼 과제 {dn} · 같은 과제 {len(d) - up - dn}{extra}")
+    print(f"{label}: {m:+.2%} ({1 - alpha:.1%} {lo:+.2%} ~ {hi:+.2%}) · 짝 과제 {len(common)}/{len(tasks)} · 더 푼 과제 {up} · 덜 푼 과제 {dn} · 같은 과제 {len(d) - up - dn}{extra}")
     return m, lo, hi
 
 
@@ -842,6 +860,7 @@ def sens_paired(MA, MB, sa, sb, tasks):
         ka = sum(x["res"] for x in ra); kb = sum(x["res"] for x in rb); ea = max(na, len(MA["by"].get(t, []))); eb = max(nb, len(MB["by"].get(t, [])))
         dlo.append(kb / eb - (ka + ea - len(ra)) / ea); dhi.append((kb + eb - len(rb)) / eb - ka / ea)
     bl = boot(dlo); bh = boot(dhi)
+    print("민감도 비교 ⑯ 의 \"표지 있는 의심 행\" 에는 편집했는데 빈 패치 행 (마지막 편집 뒤에 되돌림 없음) 도 든다 (검토 5 차 N1)")
     print(f"민감도 비교 ⑯ — B 의 표지 있는 의심 행 {ub} 개를 그 과제의 A 해결률로: {rB[0]:+.2%} (95% {rB[1]:+.2%} ~ {rB[2]:+.2%}) · 과제 {len(dB)} | "
           f"A 의 표지 있는 의심 행 {ua} 개를 그 과제의 B 해결률로: {rA[0]:+.2%} (95% {rA[1]:+.2%} ~ {rA[2]:+.2%}) · 과제 {len(dA)}")
     print(f"  상하한 (판정에 쓰지 않는다) — 의심 행을 전부 B 에 불리하게 {bl[0]:+.2%} (95% {bl[1]:+.2%} ~ {bl[2]:+.2%}) · 전부 B 에 유리하게 {bh[0]:+.2%} (95% {bh[1]:+.2%} ~ {bh[2]:+.2%})")
@@ -1014,10 +1033,10 @@ def cmd_compare(a, expect, custom):
             problems.append(f"⑦ --{flag} 의 두 실행 ({t1}, {t2}) 은 --{flag[0]} 로 합친 서로 다른 두 실행이어야 한다")
         else:
             sub = lambda t: dict(per={x: (sum(r["res"] for r in M_["by"].get(x, []) if r["valid"] and r["tag"] == t), sum(r["valid"] for r in M_["by"].get(x, []) if r["tag"] == t)) for x in tasks})
-            pr = paired(sub(t1), sub(t2), tasks, f"같은 모델 대조 {t2} − {t1}")
+            pr = paired(sub(t1), sub(t2), tasks, f"같은 모델 대조 {t2} − {t1}", alpha=CAP_Q)   # 검토 5 차 N2 — 95% 구간이면 건강한 묶음의 10 ~ 14% 가 여기서 판정 불가가 된다
             if pr is None: problems.append(f"⑫ 같은 체크포인트의 두 실행 ({t1}, {t2}) 에 짝 과제가 없다"); pr = (0.0, 0.0, 0.0)
             m, lo, hi = pr
-            if lo > 0 or hi < 0: problems.append(f"⑫ 같은 체크포인트의 두 실행이 구분된다 ({m:+.2%}, 95% {lo:+.2%} ~ {hi:+.2%}) — {'기준' if flag == 'aa' else 'B 의 측정'}이 불안정하다")
+            if lo > 0 or hi < 0: problems.append(f"⑫ 같은 체크포인트의 두 실행이 구분된다 ({m:+.2%}, {1 - CAP_Q:.1%} {lo:+.2%} ~ {hi:+.2%}) — {'기준' if flag == 'aa' else 'B 의 측정'}이 불안정하다")
             diff_checks(s_["hs"][idx[t1]], s_["hs"][idx[t2]], t1, t2, "⑫", problems, same=True)
     pr = paired(sa, sb, tasks, f"B − A ({MB['name']} − {MA['name']})")
     if pr is None: problems.append("② 두 모델 모두 유효 행이 있는 과제가 없다"); pr = (float("nan"), float("nan"), float("nan"))
@@ -1033,7 +1052,7 @@ def cmd_compare(a, expect, custom):
            "E": f"표지 없는 빈 패치가 더 많은 쪽 ({'B' if xr > 0 else 'A'}) 의 초과분 ({abs(xr):.2%}) 이 전부 풀었을 행이었다면"}
     moved = [(key, sens[key]) for key in ("B", "A", "Bc", "Ac", "E") if cls(sens[key][1], sens[key][2]) != c0]   # ⑯ — 판정의 종류가 다섯 민감도 비교에서 모두 주 비교와 같아야 한다
     hold = bool(moved)
-    for h_ in holds: print(f"  참고 (판정에 쓰지 않는다 — 빈 패치의 수 차이는 ⑯ 의 최악 가정으로 본다): {h_}")
+    for h_ in holds: print(f"  참고 (판정에 쓰지 않는다 — 빈 패치의 수 차이는 ⑯ ⓔ 의 최악 가정이, 편집했는데 빈 패치 행은 ⑯ ⓐ ~ ⓓ 가 행마다 본다): {h_}")
     if hold:
         why = [f"{how[key]} {word[cls(r[1], r[2])]} ({r[0]:+.2%}, 95% {r[1]:+.2%} ~ {r[2]:+.2%})" for key, r in moved]
         only_empty = all(key == "E" for key, _ in moved)
@@ -1458,6 +1477,19 @@ def cmd_selftest(root):
     run("review3_R1_silent_empty_single_b", r5 + ["--b", "R_B_sil15", "--regrade", rgR + ",R_B_sil15:RG_R_B_sil15"], 3, ["판정: 보류", "SV1 판정 아님 — B 반복 없음"])
     run("review3_R1_lost_edit_in_one_b_run", r5 + pB("R_B_lost15", "R_B_clean2"), 2, ["⑫ R_B_lost15 와 R_B_clean2 의 편집했는데 빈 패치 비율이 다르다 (15/500 대 0/500"])
     run("review3_R1_lost_edit_in_both_b_runs_is_held", r5 + pB("R_B_lost15", "R_B_lost15b"), 4, ["판정: 보류 — 주 비교 (-2.90%", "편집했는데 빈 패치 15 ·"], not_text=nolack + ["판정: 구분됨", "판정: 구분 안 됨"])
+    # ---- 검토 5 차 N1 — B 두 실행의 조용한 손실 (편집 흔적 있음 · 풀었을 15 과제) 이 A 의 행동 빈 패치 (고치고 되돌림 · 못 푼 15 과제) 와 같은 수다. ⓔ 의 순 차이는 0 — ⓐ 가 행마다 봐서 보류여야 한다
+    undo5 = fc("u", "execute_bash", {"command": "cd /workspace/proj && git checkout -- . && git status"}, "On branch main\nnothing to commit, working tree clean\n")
+    nopA = list(base_i) + list(range(100, 115))
+    for nm, sv in (("R_AE1", s5), ("R_AE2", set(t5[1:61]))):
+        _mk(root, nm, t5, sv, inp5, "/ck/a", mutate=both(base_m, silent(100, 15, [edit, undo5]))); mk_rg("RG_" + nm, t5, sv, nopA, inp5)
+    r5e = ["compare", "--input", inp5, "--a", "R_AE1+R_AE2", "--aa", "R_AE1,R_AE2", "--golden", "L_G", "--noop", "L_NP"]; rgE = "R_AE1:RG_R_AE1,R_AE2:RG_R_AE2"
+    pE = lambda x, y: ["--b", f"{x}+{y}", "--bb", f"{x},{y}", "--regrade", rgE + f",{x}:RG_{x},{y}:RG_{y}"]
+    run("review5_N1_offsetting_lost_edit_is_held", r5e + pE("R_B_lost15", "R_B_lost15b"), 4,
+        ["판정: 보류 — 주 비교 (-2.90%", "B 의 표지 있는 의심 행을 그 과제의 A 해결률로 바꾸면 구분 안 됨", "B 의 표지 있는 의심 행을 빼면 구분 안 됨"],
+        not_text=nolack + ["판정: 구분됨", "판정: 구분 안 됨", "보류의 이유는 두 모델의 표지 없는 빈 패치 수 차이뿐이다", "의 초과분 (3.00%)"])
+    # 같은 수의 편집했는데 빈 패치가 둘 다 못 푸는 과제에 나면 (모델의 행동) 바꿔 넣어도 값이 움직이지 않는다 — 보류가 아니다
+    mkB("R_B_le100", s5, both(base_m, silent(100, 15, [edit])), nopA); mkB("R_B_le100b", set(t5[1:61]), both(base_m, silent(100, 15, [edit])), nopA)
+    run("review5_N1_lost_edit_on_unsolved_tasks_is_not_held", r5e + pE("R_B_le100", "R_B_le100b"), 0, ["판정: 구분 안 됨", "편집했는데 빈 패치 15 ·"], not_text=nolack + ["판정: 보류", "판정: 구분됨"])
     # ---- 검토 4 차 H1 · H2 — 건너뜀 표지 · OpenHands 의 패치와 행의 패치 (⑱) · git 증인 · 표지 없는 빈 패치 수의 차이 (⑯ 의 최악 가정)
     gst = fc("g", "execute_bash", {"command": "cd /workspace/proj && git status"}, DEFAULT_GIT_OBS)
     skp = lambda n: (lambda j, r, tj: dict(tj, test_result={"git_patch": "", "skipped": True, "skip_reason": "completions_exist_no_result"}, history=[]) if j < n else tj)
@@ -1493,7 +1525,7 @@ def cmd_selftest(root):
     def facts(rows):
         seq = lambda *cs: [{"type": "reasoning"}] + [y for c in cs for y in c]
         rows[0]["response"]["output"] = seq(fc("a", "execute_bash", {"command": "ls"}, "x" * 7000 + " AgentRuntimeTimeoutError: Runtime failed to return execute_action before the requested timeout"), fin)   # 꼬리의 런타임 오류
-        for i in range(1, 7): rows[i].update(**nopatch)
+        for i in range(1, 12): rows[i].update(**nopatch)
         rows[1]["response"]["output"] = seq(fc("a", "str_replace_editor", {"command": "create", "path": "/workspace/p/repro.py"}, "File created successfully at: /workspace/p/repro.py"),
                                             fc("b", "execute_bash", {"command": "python repro.py; rm repro.py"}, "ok"), fin)                                # 만들고 지운 파일 → 편집이 아니다
         rows[2]["response"]["output"] = seq(edit, fc("b", "execute_bash", {"command": "git checkout -- ."}, "ok"), fin)                                  # 고치고 되돌림 → 편집했는데 빈 패치가 아니다
@@ -1501,11 +1533,20 @@ def cmd_selftest(root):
         rows[4]["response"]["output"] = seq(edit, fin)                                                                                                     # 편집했는데 빈 패치
         rows[5].update(agent_error_kind="max_iteration"); rows[5]["response"]["output"] = seq(edit)                                                        # 턴 한도 + 편집 + 빈 패치
         rows[6]["response"]["output"] = seq(fc("a", "execute_bash", {"command": "ls"}, "ok"), fin)                                                         # 표지 없는 빈 패치
+        co = lambda i: fc(f"u{i}", "execute_bash", {"command": "git checkout -- ."}, "ok"); edit2 = [dict(o, call_id="e2") for o in edit]             # 검토 5 차 N1 — 되돌림은 마지막 편집 뒤의 것만 센다
+        rows[7]["response"]["output"] = seq(co(1), edit, fin)                                                                                              # 되돌리고 나서 고침 → 편집했는데 빈 패치
+        rows[8]["response"]["output"] = seq(edit, fc("v", "str_replace_editor", {"command": "undo_edit", "path": "/workspace/proj/x.py"}, "Last edit to /workspace/proj/x.py undone successfully."), edit2, fin)   # 고침 · 되돌림 · 다시 고침
+        rows[9]["response"]["output"] = seq(fc("a", "execute_bash", {"command": "git stash && sed -i 's/a/b/' x.py"}, ""), fin)                           # 한 명령 안에서 되돌림이 먼저
+        rows[10]["response"]["output"] = seq(fc("a", "execute_bash", {"command": "sed -i 's/a/b/' x.py && git checkout -- ."}, ""), fin)                  # 한 명령 안에서 되돌림이 나중 → 아니다
+        rows[11]["response"]["output"] = seq(edit, co(1), edit2, co(2), fin)                                                                               # 마지막 편집 뒤에 되돌림 → 아니다
     _mk(root, "RF", tasks, set(), inp, "/ck/b", mutate=mut(facts)); IDS.clear(); prf = []; TF = load_tag(root, "RF", tasks, dict(EXPECT), prf)
-    got = [(x["infra"], x["empty_clean"], x["lost_edit"], x["tb"], x["fin"]) for x in TF["rows"][:7]]
+    got = [(x["infra"], x["empty_clean"], x["lost_edit"], x["tb"], x["fin"]) for x in TF["rows"][:12]]
     want = [(True, False, False, False, True), (False, True, False, False, True), (False, True, False, False, True), (False, True, True, True, True), (False, True, True, False, True),
-            (False, True, True, False, False), (False, True, False, False, True)]
-    ok = got == want and not prf; results.append(ok); print(("[OK]  " if ok else "[FAIL]") + " row_facts: (인프라 문구, 표지 없는 빈 패치, 편집했는데 빈 패치, /testbed, finish) 일곱 행" + ("" if ok else f" {got} {prf}"))
+            (False, True, True, False, False), (False, True, False, False, True),
+            (False, True, True, False, True), (False, True, True, False, True), (False, True, True, False, True), (False, True, False, False, True), (False, True, False, False, True)]
+    ok_m = [marked(x) for x in TF["rows"][4:8]] == [True, True, False, True] and [marked_core(x) for x in TF["rows"][4:8]] == [False] * 4   # 편집했는데 빈 패치는 ⑯ 의 marked 에만 든다 (건강 지표의 합계에는 아니다)
+    results.append(ok_m); print(("[OK]  " if ok_m else "[FAIL]") + " row_marked: 편집했는데 빈 패치 행은 ⑯ 의 의심 행이고 건강 지표의 표지 있는 의심 행 합계에는 들지 않는다")
+    ok = got == want and not prf; results.append(ok); print(("[OK]  " if ok else "[FAIL]") + " row_facts: (인프라 문구, 표지 없는 빈 패치, 편집했는데 빈 패치, /testbed, finish) 열두 행" + ("" if ok else f" {got} {prf}"))
     print(f"자가 시험: {sum(results)}/{len(results)}" + (" — 전부 기대대로" if all(results) else " — 실패 있음"))
     return 0 if all(results) else 1
 
