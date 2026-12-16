@@ -2,7 +2,7 @@
 """SV1 가짜 모델 서버 — SWE-bench Verified 이미지에서 에이전트 고리 전체 (컨테이너 기동 → 도구 실행 → 패치 추출 → 채점 → 메모리 감시) 를 CPU 로 대조한다 (GATES.md "SV1" C7).
 
   sv1_stub_model.py <port> <input.jsonl> <log> <mode>          (`STUB_URL=http://127.0.0.1:<port>/v1 runs/sv1_run.sh …` 로 붙인다. 판정은 `judge_swe_verified.py stub`)
-  mode = mix    : 과제 순번이 짝수면 정답 패치를 /testbed 에 적용하고 끝낸다 (기대: resolved 참), 홀수면 아무것도 고치지 않는 파일 하나를 만들고 끝낸다 (기대: 패치는 있고 resolved 거짓)
+  mode = mix    : 과제 순번이 짝수면 정답 패치를 작업 디렉토리 (`/workspace/<저장소>__<판>`) 에 적용하고 끝낸다 (기대: resolved 참), 홀수면 아무것도 고치지 않는 파일 하나를 만들고 끝낸다 (기대: 패치는 있고 resolved 거짓)
   mode = memhog : 메모리를 계속 잡는 명령을 낸다 — 실측 초당 약 0.8 GiB, 상한 32 GiB 까지 약 40 초 (기대: 컨테이너가 상한에서 종료되고 행에 oom_killed.
                   상한은 기동기의 고정값 그대로 둔다 — 본 측정과 같은 감시 설정을 잰다. 과제 수 × 32 GiB 가 잠깐 잡히므로 과제는 몇 개만 준다).
                   명령은 진행 줄을 계속 찍는다 — OpenHands 의 bash 도구는 30 초 동안 출력이 없으면 명령을 둔 채 돌아온다 (2026-12-16 `sv1_c7_mem1`: 조용한 명령이라 23.5 GB 에서
