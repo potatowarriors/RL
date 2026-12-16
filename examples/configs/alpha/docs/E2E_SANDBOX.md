@@ -737,6 +737,27 @@ CPU 로 가를 수 있는 순서: SIF 내용 전수 조사 → 컨테이너 안 
 - 서버 의존성은 실행 때 네트워크로 깔면 60 초 한도 · 일시 오류 · 과제 환경 변경에 걸린다. 후보: 미리 만든 독립 파이썬을 읽기 전용으로 붙여 기동 스크립트의 탐색 경로에 둔다 (과제의 파이썬을 건드리지 않는다, 미측정) · 파생 SIF 에 굽는다.
 - 준비물 (리포 밖, `$NRL_ROOT/p0_measure/tb21/`): `tasks_sif/` (과제 정의 사본 89 — 제공 스크립트 `rewrite_task_tomls.py` 로 `docker_image` 를 로컬 SIF 경로로, `write_min_setup_sh.py` 로 `setup.sh` 를 넣었다. 원본 체크아웃은 그대로) · `sif_contents.py` · `bootstrap_probe5.sh` · `probe_sweep.sh` · `survey/sif_contents.json` · `survey/sweep_F_1217.json` · `survey/sweep_F_1217/logs/`.
 
+**다중 uid 매핑 적용 뒤의 CPU 실측 (2026-12-17 07:25 ~ 08:29, sub1 — `RL_PLAN.md` 결정 124. 모델 · Gym 서버 · GPU 없음).**
+sub1 에 `tools/apptainer/setup_session.sh --multi-uid --skip-install` 을 적용했다 (07:25): `/usr/bin/newuidmap` · `newgidmap` 의 setuid 비트를 내리고 파일 capability (`cap_setuid=ep` · `cap_setgid=ep`) 를 주고, `/etc/subuid` · `/etc/subgid` 에 세션 사용자 `100000:65536` 을 더한다. `apptainer.conf` 는 그대로다. **main1 은 바꾸지 않았다.** 세션을 다시 만들면 사라진다.
+
+| 항목 | 실측 |
+|---|---|
+| 수용 시험 (Ubuntu 24.04 · Debian 12 이미지) | 컨테이너 안 `uid_map` 이 `0 → 세션 사용자` · `1 ~ 65536 → 100000 ~` · `chown 42` 성공 · `apt-get update` rc 0 · tmux 설치 rc 0 (둘 다) |
+| 89 이미지, 제공된 최소 `setup.sh` 방식 (`survey/sweep_M_1217`, 동시 12, 07:26 ~ 07:32) | 컨테이너 기동 **89/89** (앞의 glibc 실패 45 가 없어졌다) · root-mapped 로 떨어진 것 0 · `setup.sh` rc 0 89/89 · **환경 서버 `/health` 응답 77/89** · 서버 파이썬을 못 찾은 것 12 (`setup.sh` 의 apt · pip 가 조용히 실패 — 오류를 버린다) · `setup.sh` 60 초 초과 6 (최대 107 초) · tmux 설치 rc 0 81/89 · curl 설치 rc 0 87/89 · `NO_PUBKEY` 0 |
+| 같은 방식, 걸린 24 과제를 동시 3 으로 다시 (`survey/sweep_M_1217_retry`) | `/health` 21/24 — Ubuntu 24.04 의 실패는 일시 오류였다 (`security.ubuntu.com` 의 `noble-security/universe` 색인 해시 불일치 — 다시 돌리면 다른 과제가 걸린다: 서버 파이썬 실패 1 · tmux 실패 3 이 새로 났다). 08:16 의 전수에서는 apt 실패 0 이었다 — **미러 상태에 따라 0 ~ 약 10% 가 실패한다** |
+| 지속 실패 | Debian 11 이미지 둘 (`qemu-alpine-ssh` · `qemu-startup`) 의 curl 설치가 세 번 모두 404 (`debian-security` 의 `curl 7.74.0-1.3+deb11u16` 이 미러에 없다). 채점기 (`tests/test.sh`) 가 curl 을 apt 로 깔므로 이 두 과제는 지금 미러 상태에서 채점이 안 될 수 있다 — oracle 대조로 확인한다 |
+| **미리 만든 서버 파이썬을 붙이는 방식** (`survey/sweep_P6_1217`, 89 이미지, 08:16 ~ 08:20) — `server_py/` (공용 uv 파이썬 3.13.14 의 사본 + uvicorn 0.58.0 · fastapi 0.168.1 · pydantic 2.14.4, 144 MB, 쓰기 금지) 를 `APPTAINER_BIND=/proc,<server_py>:/opt/miniconda3:ro` 로 붙이고 `setup.sh` 를 두지 않는다. 기동 스크립트의 탐색 순서 다섯째가 `/opt/miniconda3/bin/python3` 다 (`singularity.py:296`) — Gym 패치가 필요 없다 | `/health` 응답 **88/89** (응답까지 중앙 1.8 초 · 최대 7.2 초 — 60 초 한도 안) · `/exec` 88/88 · 이미지에 `/opt/miniconda3` · `/opt/conda` 가 이미 있는 것 0/89 · **과제의 python3 는 `/exec` 안에서 경로 · 버전 · PATH 가 붙이기 전과 같다 88/88** · 과제의 python3 가 uvicorn 을 못 부른다 88/88 (기대 — 과제 환경에 아무것도 더하지 않았다) · 새로 생긴 환경변수 0 |
+| 그 방식이 안 되는 한 과제 | `fix-code-vulnerability`: 과제의 파이썬 (3.11.14) 에 uvicorn 0.38.0 이 이미 있어 탐색이 거기서 멈추는데 fastapi 가 없다 → 서버가 죽는다. 이 과제만 제공된 최소 `setup.sh` 를 둔다 (과제 파이썬에 fastapi 등을 더한다 — 07:26 전수에서 9 초 · `/health` 응답) |
+| 같은 전수의 apt (에이전트 · 채점기가 실행 중에 쓰는 명령) | `apt-get update` rc 0 88/88 · tmux + asciinema 설치 rc 0 88/88 · curl 설치 rc 0 86/88 (위 Debian 11 둘) |
+| 코드 sandbox (`tools/sandbox/run_sandbox.sh`) — 다중 uid 매핑에서 | **기동기의 이미지 풀기가 실패한다**: `apptainer build --fakeroot --sandbox` → `FATAL: failed to mount proc filesystem: operation not permitted` (매핑이 있으면 빌드가 proc 을 새로 붙이려 한다 — 이 세션에서는 금지). `--fakeroot` 없이 풀면 (26 초, 파일 소유자는 전부 세션 사용자) 기동기의 나머지는 그대로 돈다: 워커 192 · `sandbox_controls.py` **16/16 PASS** (Lean 동시 32 에서 96/96, 최대 16.3 초 · python 449 req/s · 네트워크 차단 · 격리). 결과 `ctrl/sandbox_controls_sub1_multiuid_1217.json`. sandbox 는 내렸다. **운영 sandbox 는 main1 (바꾸지 않음) 에서 돈다 — 지금 영향은 없다. main1 에도 매핑을 적용하려면 기동기의 풀기 한 줄을 먼저 고쳐야 한다 (승인 대상).** sub1 의 `/tmp/alpha_sandbox_rootfs` (16 GB) 는 남겨 두었다 |
+| harbor 환경 (대조용 `venv_harbor/` — Gym 의 고정 커밋 `9dddd797` = harbor 0.1.42) | 그대로 깔면 `daytona` 2.15.0 이 들어와 `harbor.environments.factory` 의 import 가 죽는다 (`AsyncSandbox is not exported`). harbor 는 `daytona>=0.121.0` 만 요구한다. Gym 의 `uv.lock` 은 0.183.0 — 그 버전으로 고정하면 된다. **`gym env start` 가 만드는 `harbor_agent` venv 도 같은 문제를 만날 수 있다 (미확인 — 체인 `r1217` 이 끝난 뒤 확인)** |
+| oracle 대조 한 과제 (`regex-log`, 제공 환경 클래스 그대로 · 서버 파이썬 붙임) | 보상 1.0 · 24.7 초 (환경 기동 2.1 초 · 채점 22.0 초) · `ctrf.json` · `reward.txt` 생성 — **컴퓨팅 노드에서 Docker 없이 나온 첫 유효 채점** |
+| oracle (89, 기대 보상 1) → nop (89, 기대 0) 전수 (`ctrl/oracle_1217` · `ctrl/nop_1217`, 동시 12) | 진행 중 (08:25 기동). 08:28 의 중간값: 24 완료 · 보상 1.0 이 23 · 0.0 이 1 (`build-cython-ext` — 예외 없음, 원인 미확인) |
+
+- 읽는 법: 다중 uid 매핑으로 막힘 #3 (컨테이너 안 apt) 이 풀렸다. 막힘 #1 (서버 의존성) 은 제공된 `setup.sh` 로도 풀리지만 미러 상태에 따라 0 ~ 약 10% 가 조용히 실패하고 과제의 파이썬을 바꾼다 — 서버 파이썬을 붙이는 쪽은 네트워크에 기대지 않고 과제 환경을 바꾸지 않는다 (88/89). 어느 쪽을 쓸지는 측정 조건 보고에서 정한다 (승인 대상).
+- 에이전트 (tmux · asciinema) 와 채점기 (curl · uv) 의 실행 중 apt 는 어느 방식에서도 남는다 — 미러 일시 오류가 trial 실패로 나타난다. 유효성 판정이 이 실패를 모델의 실패와 갈라야 한다 (막힘 #9).
+- 준비물 (리포 밖, `$NRL_ROOT/p0_measure/tb21/`): `build_server_py.sh` · `server_py/` (+ `server_py.freeze.txt`) · `bootstrap_probe6.sh` · `probe6_sweep.sh` · `sweep_summary.py` · `sweep6_summary.py` · `tasks_p6/` (과제 사본 — `environment/files/setup.sh` 를 뺐다, `fix-code-vulnerability` 만 남김) · `venv_harbor/` (+ `venv_harbor.freeze.txt`) · `harbor_ctrl.py` · `harbor_ctrl_sweep.sh` · `survey/sweep_M_1217*` · `survey/sweep_P6_1217*` · `ctrl/`.
+
 ## 9. 열린 결정
 
 | # | 결정 | 권고 | 시점 |
