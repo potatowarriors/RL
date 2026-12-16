@@ -11,6 +11,7 @@
   SWE-rebench-V2  <out>/swerebench/{instance_id}.sif
   R2E-Gym         <out>/r2egym_{image tag, ':' -> '_'}.sif          (제공 도구와 같은 이름)
   SWE-Gym         <out>/swegym_sweb.eval.x86_64.{instance_id, '__' -> '_s_', 소문자}.sif
+  SWE-bench Verified  <out>/swebench_sweb.eval.x86_64.{instance_id, '__' -> '_1776_'}.sif   (제공 도구와 같은 이름, 벤치 측정용 — 2026-12-16)
 
 user namespace 가 막힌 세션에서도 돈다 (변환은 namespace 를 쓰지 않는다 — 2026-11-20 실측).
 
@@ -68,6 +69,10 @@ def tasks_from_blend(path: str):
             elif "SWE-Gym" in ds:
                 name = "sweb.eval.x86_64." + iid.replace("__", "_s_").lower()
                 image, rel = f"xingyaoww/{name}", f"swegym_{name}.sif"
+            elif "SWE-bench_Verified" in ds:
+                # 제공 도구 `download_swe_images.py` 와 같은 이미지 · 파일 이름. Gym `_find_container` 의 첫 후보 (`__` -> `_1776_`) 다.
+                name = "sweb.eval.x86_64." + iid.replace("__", "_1776_")
+                image, rel = f"swebench/{name}", f"swebench_{name}.sif"
             else:
                 yield iid, ds, None, None, None
                 continue

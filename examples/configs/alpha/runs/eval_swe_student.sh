@@ -220,6 +220,7 @@ $PO
         - $SIF/r2egym_{instance_id}.sif
         - $SIF/swegym_sweb.eval.x86_64.{instance_id}.sif
         - $SIF/swerebench/{instance_id}.sif
+        - $SIF/swebench_sweb.eval.x86_64.{instance_id}.sif
 swe_agents_val:
   responses_api_agents:
     swe_agents:
@@ -236,6 +237,7 @@ $PO
         - $SIF/r2egym_{instance_id}.sif
         - $SIF/swegym_sweb.eval.x86_64.{instance_id}.sif
         - $SIF/swerebench/{instance_id}.sif
+        - $SIF/swebench_sweb.eval.x86_64.{instance_id}.sif
 YAML
 export PATH=/home/work/vidsearch/tools/bin:$PATH UV_CACHE_DIR=/home/work/vidsearch/tools/uv_cache \
        UV_PYTHON_INSTALL_DIR=/home/work/vidsearch/tools/uv_python RAY_TMPDIR=/tmp
