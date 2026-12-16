@@ -679,6 +679,47 @@ alpha 에 걸리는 제약:
 
 **미확인 · 미측정**: 종단 실행 전부 (컨테이너 · Ray · GPU) · Harbor 0.1.42 의존성이 Gym 0.6.0 고정과 풀리는지 (harbor venv 미설치) · 이미지 9 종의 Apptainer 빌드 · alpha 의 과제 통과율과 보상이 갈리는 과제 비율 · 포트를 여는 과제 비율 · 턴당 생성 상한 잘림 빈도 · R3 를 켠 harbor 경로 (하니스가 `routed_experts` 를 넘기는 것은 판독) · TMax 과제의 `harbor_agent` 호환.
 
+### 8.2 TB-2.1 평가를 컴퓨팅 노드에서 — 경로 조사 (2026-12-16, 읽기 전용 · 실행 0 건, `RL_PLAN.md` 결정 121 · 122)
+
+배경: 평가는 컴퓨팅 노드에서만 돌린다 (gpu06 금지, 결정 121). TB-2.1 은 최종 평가에 넣는다 (결정 122). 아래는 조사 에이전트가 **코드와 파일을 읽은 결과** 다 — 컨테이너 · Gym 서버 · 모델은 띄우지 않았다.
+집계 스크립트와 과제 전수 표는 `/tmp` 의 세션 작업 공간에 있었고, 실행 계획이 승인되면 `$NRL_ROOT/p0_measure/tb21/` 로 다시 만든다.
+
+**지금까지의 측정 조건 (gpu06 — 비교 기준이던 값의 조건)**
+
+| 항목 | 값 |
+|---|---|
+| 하니스 | harbor 0.22.0 · terminus-2 · `parser_name=json` · Docker |
+| 반복 · 동시 수 | 과제 89 × k 8 = 712 trial · 동시 32 (스위트 기본값 — 11-11 실행의 실제 값은 미확인) |
+| 한도 | 과제의 시간 한도 그대로 · 턴 상한 없음 · 턴당 `max_tokens` 65,536 · T 1.0 · top-p 0.95 |
+| 사고 복원 | `TB2_THINK=restore` (`interleaved_thinking=true` + `truncate_history_thinking=false` + `tau_proxy.py`) |
+| 서빙 | fp32 · prefix cache 끔 · `--max-model-len 262144` (litellm 입력 229,376 · 출력 32,768) |
+| MOPD1 학생 결과 | 해결 21/712 = 2.95% · 부분 점수 27.5% · 시험 1 개 이상 통과 56.0% · 소요 7 시간 40 분 · `AgentTimeoutError` 31.7% · 46,427 step · 입력 24.9 억 토큰 |
+
+**제공되는 경로** — Gym `harbor_agent` (`Terminus2NemoGym` + `SingularityEnvironment`, harbor 0.1.42). 이것 말고 컴퓨팅 노드에서 Docker 없이 TB-2.1 을 도는 제공 경로는 없다 (§8.1: 새 `environment_servers/harbor` 는 Gym main 을 요구한다).
+**그대로 띄우면 유효한 채점이 0 건이다.** 막는 것 (전부 코드 판독, 미실행):
+
+| # | 막는 것 | 근거 | 고칠 자리 (후보) |
+|---|---|---|---|
+| 1 | 과제 이미지에 환경 서버가 쓰는 python3 · uvicorn · fastapi 가 없다 | 로컬 SIF 4 개 중 uvicorn 0 · python3 2. 기동 스크립트가 `exit 1` → 보상 0 · `metadata: {}` | 이미지에 실행 환경을 더하거나 (파생 SIF) 호스트의 독립 파이썬을 붙인다 |
+| 2 | SIF 4/89 — 없으면 실행 중 `singularity pull` | `$NRL_ROOT/sif/tb21` | 사전 변환 (Docker Hub 익명 한도: 노드당 시간당 약 100) |
+| 3 | 컨테이너 안 `apt-get` (tmux 78 과제 · 채점기의 curl + uv 66 ~ 82 과제) 이 root-mapped fakeroot 에서 실패할 수 있다. 채점기 89 개 전부가 실행 중에 네트워크로 설치한다 — 실패하면 조용히 보상 0 | 과제 `tests/test.sh` 전수 집계 | CPU 대조로 실측 (oracle 에이전트) |
+| 4 | `APPTAINER_BIND=/proc` · `APPTAINER_IGNORE_FAKEROOT_COMMAND=1` 필요 | §5 · §6.1 의 세션 설정 | 실행기 환경변수 |
+| 5 | 채점 exec 의 HTTP 한도 600 초 고정 — 과제 87/89 의 채점 한도가 600 초보다 길다 | `custom_envs/singularity/singularity.py:703-704, 737-739` | Gym 패치 또는 환경 하위 클래스 |
+| 6 | `interleaved_thinking: true` 요청이 422 | `nemo_gym/openai_utils.py:1006-1007` (`extra="forbid"`) | Gym 패치 없이: alpha 플러그인 `gym_plugins/responses_api_models/alpha_vllm_model/app.py:53-55` 가 `reasoning_content` 를 `<think>…</think>` 로 접고 `chat_template_kwargs: {truncate_history_thinking: false}` |
+| 7 | 네트워크 namespace 공유 — 고정 포트를 여는 과제 11 개 (22 · 25 · 80 · 2222 · 5000 · 5328 · 5901 · 6665 · 8000 · 8080 ×3 · 8443) 가 서로 · fleet (8000 ~ 8007 · 8100) 과 충돌 | 과제 전수 집계 | 그 과제만 순차 실행 · fleet 포트 이동 · 또는 미측정 처리 |
+| 8 | `/exec` 의 명령 차단 목록이 `pkill` · `killall` · `halt` · `reboot` · `shutdown` · `rm … /etc\|/usr…` 가 든 입력을 조용히 버린다 | `singularity` 환경 서버 | 영향 과제 집계 뒤 결정 |
+| 9 | 실패가 보상 0 으로 위장된다 (잡 예외 · 삼킨 에이전트 예외 · 채점기 설치 실패) | `harbor_agent/app.py` | 유효성 판정이 `metadata` · `exception_info` · `ctrf.json` · 1-step 궤적을 읽어야 한다 |
+| 10 | 모델 호출 한도 120 초 (`nemo_model_server_timeout_sec`) · 턴당 생성 상한이 행에 안 남음 · `model_info` 와 fleet 문맥 창의 정합 · 닫지 않은 `</think>` 턴이 본문으로 감 | 설정 · 코드 | 설정값 · 판정 도구 |
+| 11 | 비교 가능성 — CPU 제한 없음 · 메모리 종료가 PSS 기준 · pid 보기 · harbor 0.1.42 대 0.22 (프롬프트 · 요약 기본값 미확인) · 재시도 0 | — | **gpu06 값 (MOPD1 2.95%) 과는 견주지 않는다 — 두 모델을 같은 경로로 잰다** |
+
+**과제 요구량 (전수 집계)** — 메모리 2,048 MB × 68 · 4,096 × 13 · 8,192 × 8. 에이전트 한도 중앙 900 초 · 최대 12,000 초 (`build-pov-ray`) · 합 42.2 시간. 기반 이미지는 전부 Debian 계열. 작업 디렉토리 `/app` 86 + 그 밖 3. GPU · 특권 과제 없음.
+**추정 (712 trial)** — 동시 32 에서 상한 10.6 시간 · 옛 실행 비례 7.7 시간. 동시 32 의 메모리 최악 768 GiB (쓰기용 tmpfs 16 GiB 씩 포함).
+**모델 없는 대조가 가능하다** — harbor 의 `oracle` (정답 풀이 실행, 기대 보상 1) · `nop` (아무것도 안 함, 기대 0) 에이전트.
+CPU 로 가를 수 있는 순서: SIF 내용 전수 조사 → 컨테이너 안 `apt-get update` → oracle · nop → 600 초 넘는 채점기 → 가짜 모델 2 턴 (422 · `prompt_tokens`) → 고정 포트 동시 실행 → 차단 목록 문자열.
+
+**미확인** — harbor 0.22 Terminus-2 소스 · 11-11 실행의 실제 동시 수 · fakeroot 아래 실행 중 apt/pip · 나머지 85 이미지의 내용 · 실제로 600 초를 넘는 채점기 수 · alpha 플러그인 하위 클래스를 `harbor_*_import_path` 로 불러올 수 있는지 ·
+262,144 문맥 fleet 의 컴퓨팅 노드 처리량 · `gym eval run` 이 궤적 없는 oracle 결과를 받는지 · `harbor_agent` venv 의 오프라인 생성.
+
 ## 9. 열린 결정
 
 | # | 결정 | 권고 | 시점 |
@@ -692,6 +733,7 @@ alpha 에 걸리는 제약:
 | 7 | 세션 단위 적용이 안 될 때 노드 전체 적용 수용 | 인프라 답을 본 뒤 | 인프라 답 |
 | 8 | gpu06 `alpha-eval` 의 리허설 산출물 삭제 | 시험 세션 결과와 대조한 뒤 | 시험 세션 뒤 |
 | 9 | Terminal E2E 착수 여부 · 환경 | 제공 경로는 `harbor_agent` 하나이고 레시피 · 이미지 · 실패 마스킹을 만들어야 한다 (§8). SWE 를 먼저 하고 그 뒤에 설계 보고. **2026-12-09: 재조사 (§8.1) 뒤 착수 계획을 보고했다 — 환경 경로 · 과제 출처 · 시작 체크포인트 · 프롬프트 형식 · CPU 준비 착수는 사용자 결정 대기 (`STATUS.md` "진행 중" 첫 행)** | 지금 |
+| 10 | TB-2.1 평가 경로 (컴퓨팅 노드) | 제공 경로는 Gym `harbor_agent` + Apptainer 하나이고 그대로는 유효 채점 0 건이다 (§8.2). 이미지에 실행 환경을 더하는 방식 · 채점 600 초 한도 · 사고 복원 · 고정 포트 과제 · 동시 수와 반복 · 기준 모델 재측정은 승인 대상 — 계획 보고 2026-12-16 | 지금 |
 
 ## 10. 산출물
 
