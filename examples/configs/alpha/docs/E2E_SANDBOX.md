@@ -717,8 +717,25 @@ alpha 에 걸리는 제약:
 **모델 없는 대조가 가능하다** — harbor 의 `oracle` (정답 풀이 실행, 기대 보상 1) · `nop` (아무것도 안 함, 기대 0) 에이전트.
 CPU 로 가를 수 있는 순서: SIF 내용 전수 조사 → 컨테이너 안 `apt-get update` → oracle · nop → 600 초 넘는 채점기 → 가짜 모델 2 턴 (422 · `prompt_tokens`) → 고정 포트 동시 실행 → 차단 목록 문자열.
 
-**미확인** — harbor 0.22 Terminus-2 소스 · 11-11 실행의 실제 동시 수 · fakeroot 아래 실행 중 apt/pip · 나머지 85 이미지의 내용 · 실제로 600 초를 넘는 채점기 수 · alpha 플러그인 하위 클래스를 `harbor_*_import_path` 로 불러올 수 있는지 ·
+**미확인** — harbor 0.22 Terminus-2 소스 · 11-11 실행의 실제 동시 수 · 실제로 600 초를 넘는 채점기 수 · alpha 플러그인 하위 클래스를 `harbor_*_import_path` 로 불러올 수 있는지 ·
 262,144 문맥 fleet 의 컴퓨팅 노드 처리량 · `gym eval run` 이 궤적 없는 oracle 결과를 받는지 · `harbor_agent` venv 의 오프라인 생성.
+
+**CPU 실측 (2026-12-17 00:00 ~ 00:50, main1 — 컨테이너는 `--writable-tmpfs` 라 끝나면 사라진다. 모델 · Gym 서버 · GPU 없음).** 제공 환경의 컨테이너 명령 (`singularity exec --no-mount … --writable-tmpfs --fakeroot --containall --pid`) 과 기동 순서 (과제 `setup.sh` → 서버 파이썬 탐색 → 환경 서버) 를 본뜬 탐침이다.
+
+| 항목 | 실측 |
+|---|---|
+| 과제 이미지 변환 (#2) | 89/89 (`$NRL_ROOT/sif/tb21`, 18 GB, 실패 0) — 닫힘 |
+| 이미지 내용 전수 (SIF 의 파일 목록, 컨테이너 미기동) | python3 63 · pip 54 · uvicorn 패키지 1 · fastapi 0 → **환경 서버가 그대로 뜨는 이미지 0/89** (#1 확정). tmux 11 · asciinema 10 · curl 18 · `apt-get` 89 · apt 목록 31 · CA 인증서 73 |
+| root-mapped 방식 (지금의 세션 설정, `APPTAINER_IGNORE_FAKEROOT_COMMAND=1`) | `apt-get update` 4/4 실패 (`seteuid 42 failed` · `setgroups … Operation not permitted`). `APT::Sandbox::User "root"` 를 주면 내려받기는 되지만 Ubuntu 24.04 이미지에서 dpkg 가 `libutempter0` (tmux 의 의존) 을 풀지 못한다 — 소유 그룹이 root 가 아닌 파일의 chown 이 단일 id 매핑에서 실패. Debian 13 한 이미지 (tmux 가 이미 있음) 에서는 서버 의존성 · curl 설치 성공 |
+| 호스트 `fakeroot` 명령 방식 (위 변수를 빼면 Apptainer 가 고르는 방식) — 89 이미지 전수 | **45 이미지는 컨테이너가 뜨지 못한다**: `version GLIBC_2.38 not found (required by /.singularity.d/libs/libfakeroot.so)` (호스트 glibc 2.39, 이미지가 더 낡다). 뜬 44 (Ubuntu 24.04 39 · Debian 13 5) 에서는 제공된 최소 `setup.sh` 로 서버 기동 · `/exec` 44/44 |
+| 같은 방식, 뜬 44 이미지의 `setup.sh` 시간 | 중앙 32 초 · p90 89 초 · 최대 220 초, **60 초 초과 8** — 환경이 서버를 기다리는 한도가 1 초 × 60 회다 (`singularity.py:399`). 첫 `apt-get update` 실패 2/44 (일시 오류) |
+| 같은 방식, tmux · curl 설치 (harbor 가 쓰는 명령 그대로) | tmux 설치 실패 11/44 — `setup.sh` 가 python3 를 apt 로 깐 뒤의 `apt-get update` 가 `NO_PUBKEY 871920D1991BC93C` (원인 미확정, 첫 update 는 같은 컨테이너에서 성공). curl 설치 실패 9/44 |
+| 제공된 최소 `setup.sh` (`write_min_setup_sh.py`) 의 성질 | `DEBIAN_FRONTEND` 없이 apt 를 부른다 — stdin 이 열려 있으면 tzdata 질문에서 멈춘다 (1 건, 900 초 한도까지). pip 가 있는 이미지에서는 과제의 파이썬에 14 패키지를 더하고 (7 초), python3 가 없는 26 이미지에는 시스템 python3 를 깐다 — 과제 환경이 바뀐다 |
+| 다중 uid 매핑 (`tools/apptainer/setup_session.sh --multi-uid`, §5 에 실측 PASS · **미승인이라 이 세션에 적용하지 않았다**) | 읽기만: 두 노드의 `/etc/subuid` 에 세션 사용자 없음 · `newuidmap` setuid · CAP_SETUID · CAP_SETGID 있음 · sudo 가능. 이 방식에서의 apt · dpkg · tmux 는 미측정 |
+
+- 읽는 법: root-mapped 와 호스트 fakeroot 명령 어느 쪽도 89 과제를 덮지 못한다 (#3 은 "실패할 수 있다" 가 아니라 실패한다). 에이전트 (모델) 와 채점기가 실행 중에 apt · pip 를 쓰므로 서버 의존성을 미리 넣는 것만으로는 풀리지 않는다 — 컨테이너 안 root 가 진짜 root 처럼 동작해야 한다. 그 방식이 다중 uid 매핑이다 (승인 대상 — 세션 설정 변경).
+- 서버 의존성은 실행 때 네트워크로 깔면 60 초 한도 · 일시 오류 · 과제 환경 변경에 걸린다. 후보: 미리 만든 독립 파이썬을 읽기 전용으로 붙여 기동 스크립트의 탐색 경로에 둔다 (과제의 파이썬을 건드리지 않는다, 미측정) · 파생 SIF 에 굽는다.
+- 준비물 (리포 밖, `$NRL_ROOT/p0_measure/tb21/`): `tasks_sif/` (과제 정의 사본 89 — 제공 스크립트 `rewrite_task_tomls.py` 로 `docker_image` 를 로컬 SIF 경로로, `write_min_setup_sh.py` 로 `setup.sh` 를 넣었다. 원본 체크아웃은 그대로) · `sif_contents.py` · `bootstrap_probe5.sh` · `probe_sweep.sh` · `survey/sif_contents.json` · `survey/sweep_F_1217.json` · `survey/sweep_F_1217/logs/`.
 
 ## 9. 열린 결정
 
