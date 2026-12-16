@@ -10,6 +10,15 @@ pre-train·SFT·벤치 쪽 사고는 Pai `examples/alpha/docs/KNOWN_ISSUES.md` �
 
 
 
+## LCB 재측정이 서버 16/16 준비 뒤 롤아웃 0 건으로 멈춤 — 리포 밖 측정 스크립트에 남은 옛 노드 주소 (2026-12-16 10:09 ~ 10:41, ✅ 주소 교정 뒤 새 tag 로 재기동 · 생성 확인)
+
+- **증상**: `runs/eval_lcb.sh lcb_mopd1_recheck_1216=<mopd1 120> lcb_mopd2_s2_120=<mopd2 hf_s2 120>` (10:09:05 기동, commit `edce2c1a3`, 결정 119). 10:12:11 `servers ready: 16/16`, 10:12:35 `servers up` 뒤 26 분 동안 `rollouts.jsonl` 0 바이트 · 두 노드 GPU 16 장 사용률 0%. `env_start.log`: `Waiting for 16 model endpoint(s) to answer: http://10.0.37.4:8000/v1 …` → 10:23 `Error: 16 model endpoint(s) never answered within 600s` → Gym 이 자기 Ray 와 서버를 내렸다. `eval_run.log`: `gym eval run` 클라이언트가 내려간 agent 서버 `127.0.0.1:10963` 에 `ClientOSError` 재시도만 반복 (retry 1,815 · 927 초 · 누적 479,100 건) — 실행기는 끝나지 않는다.
+- **원인 (자명한 주소 오류 — 진단 절차의 독립 검증에서 제외)**: `$NRL_ROOT/p0_measure/run_measure.sh` 14 행이 노드 주소를 `10.0.37.4 10.0.37.2` 로 하드코딩하고 있었다 (수정 시각 10-08). 세션을 다시 만든 뒤 주소는 main1 10.0.45.4 · sub1 10.0.45.2 다. 확인: 옛 주소 :8000 연결 안 됨 · 지금 주소의 서버 16/16 응답. `eval_lcb.sh` 본체의 준비 확인은 역할 이름에서 풀도록 이미 고쳐져 있어 16/16 을 보고 측정으로 넘어갔다 — 실행기와 측정 스크립트가 서로 다른 주소를 봤다. 11-11 뒤로 LCB 를 돌린 적이 없어 드러나지 않았다.
+- **조치**: 10:41:06 멈춘 실행기 (pid 2382640 의 프로세스 그룹 3 개) SIGTERM → fleet 내림 (main1 `stop_fleet.sh` · sub1 `ray_serve_alpha.py stop`, 10:42 GPU 16 장 해제) → `run_measure.sh` 14 행을 `getent hosts main1 · sub1` 풀이로 교정 (원본 `run_measure.sh.bak_20261216`, bash 로 16 주소 확인) → 10:42:52 새 tag `lcb_mopd1_recheck_1216b` 로 재기동. 10:44:42 `servers ready: 16/16`, 10:49 `Collecting rollouts 320/1288` · GPU 16 장 99% · 준비 검사 실패 문구 0 · `ClientOSError` 0. 공용 스크립트 수정을 먼저 하고 사용자에게 보고했다 (죽은 주소의 복원, 측정 조건 무변경). 실패한 tag 디렉토리 `lcb_mopd1_recheck_1216` (입력 사본 18 GB 포함) 는 그대로 둔다.
+- **남은 것**: `gym eval run` 은 환경이 내려가도 재시도만 하며 끝나지 않는다 — 실행기에 "환경이 죽었는가" 검사가 없다. 감시는 `env_start.log` 의 `never answered` 와 GPU 사용률로 한다. `run_measure.sh` 는 리포 밖이라 git 이력이 없다 (`p03_orchestrate.sh` · `p04_measure.sh` · `p04b_measure.sh` 도 이 스크립트를 부른다).
+- **같은 날 먼저 본 것**: main1 에 FlashInfer `gdn_prefill_sm90` 캐시가 없어 첫 서버 기동이 45 분 걸렸다 (GPU 1 장 선빌드 09:21:45 → 10:07:58, 함정 표 12-01). 한도는 `eval_lcb.sh` 30 분 · Pai `run_suite.sh` 20 분이다 — 세션을 다시 만든 노드에서는 벤치 전에 한 장으로 먼저 띄운다.
+- **선행 사례**: 조사하지 않음 (주소 오류). **독립 검증**: 제외 — 오류 문구의 주소와 `getent` 결과의 대조로 원인이 정해진다.
+
 ## 본 런 `teacher_mixed/s1` 이 step 10 에서 오류 없이 멈춤 — Gym calendar 채점 서버의 이벤트 루프가 요청 하나에 묶였다 (2026-12-12 20:36 ~ 12-13 17:41, ✅ 고치기 전 실제 서버에서 재현 · Gym 패치 0005 로 수정 · `s1` 중단 뒤 `s2` 로 새로 기동 — 결정 112)
 
 - **증상**: 미학습 풀 혼합 teacher 본 런 (`results/alpha/teacher_mixed/s1`, 17:02:45 기동, commit `bf5632f49`). step 9 는 314 초에 끝났고 step 10 머리글이 20:37 ~ 20:39 에 찍힌 뒤 진행이 없다 (2026-12-12 22:09 현재도 같다). 드라이버 로그에 오류 문구는 없고 대기 문구만 반복된다. `rollout_groups.jsonl`: target 9 는 해소 302 그룹 (calendar 31, 마지막 20:36:16) · 유지 88 / 128 (21:15 뒤로 증가 없음), target 10 은 해소 284 그룹 · calendar 0. 미해소 그룹 146 + 164 개는 전부 calendar 다 (롤아웃 837 + 2,624 = 3,461). sub1 학습 GPU 8 장 0%, 22:07 에는 main1 8 장도 0%.
