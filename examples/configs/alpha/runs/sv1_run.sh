@@ -1,8 +1,8 @@
 #!/bin/bash
 # SV1 — SWE-bench Verified 측정의 고정 조건 기동기 (2026-12-16, docs/GATES.md "SV1", RL_PLAN 결정 122).
 # 하는 일은 둘이다: ① SV1 조건을 환경변수로 고정해 `eval_swe_student.sh` 를 부른다 (부르는 쪽의 같은 이름 환경변수는 무시한다)
-#                  ② 기동 직전에 실행 환경 기록을 `$NRL_ROOT/p0_measure/swe_verified/snap/<tag>.json` 에 쓴다 — 판정 도구
-#                     (`tools/judge_swe_verified.py` ④) 가 실행끼리 대조한다: 코드 해시 · Gym 커밋과 미커밋 변경 해시 · 환경변수 · 입력 해시.
+#                  ② 기동 직전과 실행기가 끝난 직후에 실행 환경 기록을 `$NRL_ROOT/p0_measure/swe_verified/snap/<tag>.json` · `<tag>.end.json` 에 쓴다
+#                     (`tools/sv1_snapshot.py` — 항목은 그 머리말). 판정 도구 (`tools/judge_swe_verified.py` ④) 가 앞뒤 기록과 실행끼리를 대조한다.
 #                     실행기의 armed 줄에는 MEM_STOP_GIB · GPU_SCOPE · 코드 상태가 없다 (실행기 로그 형식은 바꾸지 않는다).
 #   sv1_run.sh <tag> <hf_ckpt> <input.jsonl> [concurrency=128]
 #   고정: 200 턴 · 1,800 s · 컨테이너 32 GiB · 문맥 131,072 · CodeAct · 프리픽스 캐시 켬 · 백엔드 직접 배정 · 반복 1 · main1 의 로컬 Ray · 이 노드 GPU 만 확인 ·
@@ -31,43 +31,13 @@ export MODEL_CFG=$HERE/alpha_vllm_model_swe_8k_direct.yaml
 if [ "$DRY" = 1 ] || [ -n "$STUB_URL" ]; then export MODEL_CFG=$HERE/alpha_vllm_model_swe_8k.yaml; fi
 export DRY STUB_URL NRL_ROOT=$NRL
 mkdir -p "$SNAPDIR"
-python3 -I - "$TAG" "$CK" "$INPUT" "$CONC" "$ALPHA" "$PAI" "$SNAP" <<'PY' || { echo "실행 환경 기록을 쓰지 못했다"; exit 1; }
-import hashlib, json, os, subprocess, sys, time
-tag, ck, inp, conc, alpha, pai, snap = sys.argv[1:8]
-sha = lambda b: hashlib.sha256(b).hexdigest()[:16]
-def fsha(p):
-    try: return sha(open(p, "rb").read())
-    except OSError: return "없음"
-def tree(d, exts=None):   # 디렉토리 안 파일의 (상대 경로, 내용 해시) 를 묶은 해시 — 캐시 · venv 는 뺀다
-    h = hashlib.sha256(); n = 0
-    for root, dirs, files in os.walk(d):
-        dirs[:] = sorted(x for x in dirs if x not in ("__pycache__", ".venv", ".git", "node_modules"))
-        for f in sorted(files):
-            if f.endswith((".pyc", ".log")) or (exts and not f.endswith(exts)): continue
-            p = os.path.join(root, f); h.update(os.path.relpath(p, d).encode()); h.update(fsha(p).encode()); n += 1
-    return f"{h.hexdigest()[:16]}/{n}"
-git = lambda d, *a: subprocess.run(["git", "-C", d, *a], capture_output=True).stdout
-E = os.environ; gym = E["GYM"]
-s = {"tag": tag, "time": time.strftime("%F %T"), "ck": ck, "CONC": conc, "REPEATS": "1", "input_sha256": sha(open(inp, "rb").read()),
-     "STUB": "1" if E.get("STUB_URL") else "0"}
-for k in ("TURNS", "AGENT_TIMEOUT", "MEM_MB", "MAXLEN", "MEM_STOP_GIB", "RAY_HEAD", "EVAL_NODE", "GPU_SCOPE", "PROMPT_MIX", "PREFIX_CACHE", "OH_LOG", "HARNESS_UNPATCHED_OK", "DRY", "GYM", "PLUGINS"):
-    s[k] = E.get(k, "")
-s["MODEL_CFG"] = os.path.basename(E["MODEL_CFG"])
-for rel in ("runs/eval_swe_student.sh", "runs/sv1_run.sh", "runs/swe_fleet_metrics.sh", "runs/ray_cluster.sh", "runs/" + s["MODEL_CFG"], "tools/apply_gym_patches.sh"):
-    s["code:" + rel] = fsha(os.path.join(alpha, rel))
-s["code:gym_plugins"] = tree(os.path.join(alpha, "gym_plugins")); s["code:gym_patches"] = tree(os.path.join(alpha, "gym_patches"))
-for rel in ("eval_sft/serve_fleet.sh", "eval_sft/serve_alpha.sh", "eval_sft/stop_fleet.sh", "eval_sft/lb_proxy.py"):
-    s["pai:" + rel] = fsha(os.path.join(pai, rel))
-s["pai_head"] = git(pai, "rev-parse", "HEAD").decode().strip()   # 적기만 한다 (문서 커밋으로 바뀐다 — 위 파일 해시가 대조 대상)
-s["repo_head"] = git(alpha, "rev-parse", "HEAD").decode().strip()   # 같음
-s["gym_head"] = git(gym, "rev-parse", "HEAD").decode().strip()
-s["gym_dirty_sha"] = sha(git(gym, "diff", "HEAD") + b"\0" + git(gym, "status", "--porcelain", "--untracked-files=all", "--", "responses_api_agents/swe_agents", "responses_api_models", "nemo_gym"))
-s["swe_agents_sha"] = tree(os.path.join(gym, "responses_api_agents/swe_agents"), exts=(".py", ".yaml", ".toml", ".j2", ".sh", ".txt"))
-try: s["gpu_driver"] = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True, text=True, timeout=30).stdout.split("\n")[0].strip()
-except Exception: s["gpu_driver"] = "?"
-s["apptainer"] = subprocess.run(["apptainer", "--version"], capture_output=True, text=True).stdout.strip()
-tmp = snap + ".tmp"; json.dump(s, open(tmp, "w"), ensure_ascii=False, indent=1, sort_keys=True); os.replace(tmp, snap)
-print(f"실행 환경 기록: {snap} ({len(s)} 항목)")
-PY
-[ "${SV1_SNAP_ONLY:-0}" = 1 ] && { echo "SV1_SNAP_ONLY=1 — 기록만 쓰고 끝낸다 (기동기 시험용)"; exit 0; }
-exec bash "$HERE/eval_swe_student.sh" "$TAG" "$CK" "$INPUT" "$CONC" 1
+snap() {  # 실행 환경 기록 — 앞 (기동 직전) 과 뒤 (실행기가 끝난 직후) 에 같은 도구로 찍는다. 판정 도구가 둘을 대조한다 (실행 도중 코드 · 이미지가 바뀌지 않았는가)
+  python3 -I "$ALPHA/tools/sv1_snapshot.py" --kind agent --phase "$1" --tag "$TAG" --input "$INPUT" --ck "$CK" --conc "$CONC" --out "$2"
+}
+snap start "$SNAP" || { echo "실행 환경 기록을 쓰지 못했다"; exit 1; }
+[ "${SV1_SNAP_ONLY:-0}" = 1 ] && { snap end "$SNAPDIR/$TAG.end.json"; echo "SV1_SNAP_ONLY=1 — 기록만 쓰고 끝낸다 (기동기 시험용)"; exit 0; }
+# 실행기는 자식으로 돈다 (끝 기록을 찍어야 해서 exec 하지 않는다) — 멈출 때는 이 스크립트의 프로세스 그룹째로 내린다.
+bash "$HERE/eval_swe_student.sh" "$TAG" "$CK" "$INPUT" "$CONC" 1
+RC=$?
+snap end "$SNAPDIR/$TAG.end.json" || echo "끝 기록을 쓰지 못했다 — 판정 도구가 이 실행을 판정하지 않는다"
+exit $RC
